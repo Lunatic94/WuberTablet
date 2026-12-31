@@ -28,7 +28,7 @@ gmatch        = _G.gmatch        or string.gmatch
 tinsert       = _G.tinsert       or table.insert
 tremove       = _G.tremove       or table.remove
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.0"
+WA.Name, WA.Version = ADDON_NAME, "1.5.1"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -917,8 +917,18 @@ local function Code(c, a)
 end
 UI.Theme = { C = TC, Code = Code, Hex = hex }
 
--- Fonts: Inter from Wuber's Media/fonts, same files Wuber registers. Blizzard font fallback when Wuber is absent.
+-- Fonts: Inter from Wuber's Media/fonts, same files Wuber uses. Blizzard/Arial Narrow fallback.
+-- NOTE: this Classic client breaks FontObjects made with CreateFont (SetText then raises
+-- "FontString:SetText(): Font not set"), and SetFont returns false for addon fonts even when they
+-- load. So, exactly like Wuber's Theme/Tokens.T.SetFont: set Arial Narrow first, then set Inter
+-- on the string with SetFont and ignore the return value.
 local FONT_DIR = "Interface\\AddOns\\Wuber\\Media\\fonts\\"
+local BASE_FONT = "Fonts\\ARIALN.TTF"
+local FONT_FILES = {
+    regular = "Inter-Regular.ttf",
+    medium  = "Inter-Medium.ttf",
+    bold    = "Inter-Bold.ttf",
+}
 local function WuberLoaded()
     if type(_G.Wuber) == "table" then return true end
     local ok, loaded = pcall(function()
@@ -929,26 +939,40 @@ local function WuberLoaded()
     return ok and loaded and true or false
 end
 local WUBER_PRESENT = WuberLoaded()
-local function MakeFont(name, file, size, flags, fallback)
-    if WUBER_PRESENT and type(CreateFont) == "function" then
-        local ok, obj = pcall(CreateFont, name, FONT_DIR .. file, size, flags or "")
-        if ok and type(obj) == "table" then return obj end
-        if ok and _G[name] then return _G[name] end
-    end
-    return fallback
+local function Font(weight, size)
+    return { _wuFont = true, weight = weight, size = size }
 end
-local FONT_BODY    = MakeFont("WuberAbuseFontBody",   "Inter-Medium.ttf",  14, "", F_NORM)
-local FONT_SMALL   = MakeFont("WuberAbuseFontSmall",  "Inter-Regular.ttf", 12, "", F_SMALL)
-local FONT_BOLD    = MakeFont("WuberAbuseFontBold",   "Inter-Bold.ttf",    14, "", F_NORM)
-local FONT_TITLE   = MakeFont("WuberAbuseFontTitle",  "Inter-Bold.ttf",    22, "", _G.GameFontHighlight or F_NORM)
-local FONT_HEADING = MakeFont("WuberAbuseFontH",      "Inter-Bold.ttf",    17, "", FONT_BOLD)
-local FONT_TINY    = MakeFont("WuberAbuseFontTiny",   "Inter-Medium.ttf",  11, "", FONT_SMALL)
+local FONT_BODY    = Font("medium",  14)
+local FONT_SMALL   = Font("regular", 12)
+local FONT_BOLD    = Font("bold",    14)
+local FONT_TITLE   = Font("bold",    22)
+local FONT_HEADING = Font("bold",    17)
+local FONT_TINY    = Font("medium",  11)
 UI.Fonts = { body = FONT_BODY, small = FONT_SMALL, bold = FONT_BOLD, title = FONT_TITLE, heading = FONT_HEADING, tiny = FONT_TINY }
 
--- FontObject must be applied with SetFontObject; CreateFontString's 3rd arg is a template NAME (string)
+local function ApplyFont(obj, font)
+    if not obj then return end
+    if type(font) == "table" and font._wuFont then
+        local size = tonumber(font.size) or 14
+        local file = FONT_FILES[font.weight or "medium"] or FONT_FILES.medium
+        if type(obj.SetFont) == "function" then
+            pcall(obj.SetFont, obj, BASE_FONT, floor(size * 1.12 + 0.5), "")
+            pcall(obj.SetFont, obj, FONT_DIR .. file, size, "")
+        elseif obj.SetFontObject and _G.GameFontNormal then
+            pcall(obj.SetFontObject, obj, _G.GameFontNormal)
+        end
+    elseif type(font) == "table" or type(font) == "userdata" then
+        if obj.SetFontObject then pcall(obj.SetFontObject, obj, font) end
+    elseif obj.SetFontObject and _G.GameFontNormal then
+        pcall(obj.SetFontObject, obj, _G.GameFontNormal)
+    end
+end
+UI.ApplyFont = ApplyFont
+
+-- CreateFontString's 3rd arg is a template NAME (string); we apply our own font descriptor.
 local function FS(parent, layer, font)
     local fs = parent:CreateFontString(nil, layer or "OVERLAY")
-    if font and fs.SetFontObject then fs:SetFontObject(font) end
+    ApplyFont(fs, font or FONT_BODY)
     return fs
 end
 
@@ -1153,7 +1177,7 @@ local function StyleButton(b, primary)
         self._active = on and true or false
         paint(self, false, false)
     end
-    b.SetNormalFontObject = function(self, font) self.fs:SetFontObject(font) end
+    b.SetNormalFontObject = function(self, font) ApplyFont(self.fs, font) end
     paint(b, false, false)
 end
 
@@ -1338,7 +1362,7 @@ local function TextBox(parent, text, get, set, w, tipLines)
     local eb = CreateFrame("EditBox", nil, box, "BackdropTemplate")
     eb:SetPoint("LEFT", box, "LEFT", 8, 0); eb:SetPoint("RIGHT", box, "RIGHT", -8, 0); eb:SetHeight(20)
     eb:SetAutoFocus(false)
-    if eb.SetFontObject then eb:SetFontObject(FONT_SMALL) end
+    ApplyFont(eb, FONT_SMALL)
     eb:SetTextColor(C(TC.white))
     eb:SetText(tostring(get() ~= nil and get() or ""))
     eb:SetScript("OnEnterPressed", function(self)
@@ -1794,7 +1818,7 @@ closeB:SetSize(26, 26)
 closeB:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -10)
 StyleButton(closeB, false)
 closeB.fs:SetText("x")
-closeB.fs:SetFontObject(FONT_HEADING)
+ApplyFont(closeB.fs, FONT_HEADING)
 closeB:SetScript("OnClick", function() frame:Hide() end)
 local function reclose() closeB:ClearAllPoints(); closeB:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -10) end
 reclose()
@@ -2146,7 +2170,7 @@ do
         local row = CreateFrame("Frame", nil, child)
         row:SetSize(600, 22)
         row:SetPoint("TOPLEFT", 0, -(i - 1) * 22)
-        local fs = FS(row, "OVERLAY", F_SMALL)
+        local fs = FS(row, "OVERLAY", FONT_SMALL)
         fs:SetPoint("LEFT", row, "LEFT", 2, 0)
         fs:SetPoint("RIGHT", row, "RIGHT", -62, 0)
         fs:SetJustifyH("LEFT")
@@ -4724,7 +4748,7 @@ mm:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 mm:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
 local mmBg = mm:CreateTexture(nil, "BACKGROUND")
 mmBg:SetSize(18, 18); mmBg:SetPoint("CENTER"); mmBg:SetColorTexture(0.30, 0.55, 0.90, 1)
-local mmTxt = FS(mm, "OVERLAY", F_NORM)
+local mmTxt = FS(mm, "OVERLAY", FONT_BODY)
 mmTxt:SetPoint("CENTER", mm, "CENTER", 0, 0)
 mmTxt:SetText("W")
 
