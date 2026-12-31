@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.6.1"
+WA.Name, WA.Version = ADDON_NAME, "1.7.0"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -276,6 +276,8 @@ local DEFAULTS = {
     },
 
     play = { delay = 0.05, count = 5, loop = false },
+    sim  = { place = "", locks = 3, summonTime = 10, clickRate = 10, speed = 4,
+             autoSummon = true, autoClick = true, snipe = true, running = false },
     ui   = { minimap = true, w = 1040, h = 720 },
 }
 
@@ -2177,11 +2179,11 @@ do
     p.layout = function(w, h) st:Resize(math.max(200, w - 28)) end
 end
 
----------------------------------------------------------------- Invite
+---------------------------------------------------------------- Invite + Summon Simulator
 local invStat
 do
     local p = NewPage("Invite")
-    local st = Stack(p, -6)
+    local st = Stack(p, -4)
 
     local r = st.Add(26)
     CheckBox(r, "Auto invite (rate-limited bulk invites)",
@@ -2191,25 +2193,31 @@ do
     Slider(r, "Invite rate (per second)", 1, 40, 1,
         function() return WA.db.invite.rate end,
         function(v) WA.db.invite.rate = floor(v) end,
-        function(v) return floor(v) .. " / sec" end)
+        function(v) return floor(v) .. " / sec" end,
+        { "How many invites per second the engine is allowed to send.",
+          "Wuber/Blizzard throttle bursts: keep 6-12/sec for smooth bulk inviting." })
 
     r = st.Add(44)
     Slider(r, "Burst (max per tick)", 1, 20, 1,
         function() return WA.db.invite.burst end,
         function(v) WA.db.invite.burst = floor(v) end,
-        function(v) return tostring(floor(v)) end)
+        function(v) return tostring(floor(v)) end,
+        { "Maximum number of invites sent in one flush tick." })
 
     r = st.Add(44)
     Slider(r, "Flush interval (s)", 0.02, 1.00, 0.01,
         function() return WA.db.invite.tick end,
         function(v) WA.db.invite.tick = v end,
-        function(v) return string.format("%.2f s", v) end)
+        function(v) return string.format("%.2f s", v) end,
+        { "How often the invite queue is flushed.",
+          "Lower = smoother rate. The timer starts on PLAYER_LOGIN." })
 
     r = st.Add(44)
     Slider(r, "Stop inviting at group size (0 = off)", 0, 40, 1,
         function() return WA.db.invite.maxMembers end,
         function(v) WA.db.invite.maxMembers = floor(v) end,
-        function(v) return floor(v) == 0 and "off" or floor(v) .. " members" end)
+        function(v) return floor(v) == 0 and "off" or floor(v) .. " members" end,
+        { "Stop sending invites when the party/raid reaches this size.", "0 = no limit." })
 
     r = st.Add(26)
     CheckBox(r, "Auto-accept incoming invites (no popup)",
@@ -2235,11 +2243,262 @@ do
 
     r = st.Add(20)
     invStat = NewLabel(r, "", 0.7, 0.85, 1)
+    r = st.Add(20)
+    local simTip = NewLabel(r, "SIMULATOR -> what if I had a summoner crew at a spot? test auto-summon, auto-click and sniping.", 0.72, 0.68, 0.86, FONT_SMALL)
+    Tip(simTip, "Summon simulator", "Runs a virtual Wuber market at the chosen spot using your tracked demand, fares and rivals. It never invites, casts or clicks in game - it only simulates outcomes so you can test before you have 3 Warlocks ready.")
+
     UI.RefreshInvite = function()
         invStat.fs:SetFormattedText("queue: %d | sent: %d | actual: %.1f/sec | group: %d",
             #Inv.queue, Inv.sent, Inv.PerSecond(), GroupSize())
+        if WA.SimUi and WA.SimUi.Refresh and WA.SimUi.page and WA.SimUi.page:IsShown() then
+            WA.SimUi.Refresh()
+        end
     end
-    p.layout = function(w, h) st:Resize(math.max(200, w - 28)) end
+
+    -- ============================================================ SIMULATOR STATE (engine functions attach later)
+    WA.Sim = WA.Sim or { locks = { { stage = 0, t = 0, dur = 0 }, { stage = 0, t = 0, dur = 0 }, { stage = 0, t = 0, dur = 0 } },
+        events = {}, history = {}, elapsed = 0, gold = 0, summons = 0, lost = 0, snipes = 0, orders = 0,
+        orderAcc = 0, snipeTimer = 18, chartDirty = true }
+    function WA.Sim.FmtTime(sec)
+        sec = floor(tonumber(sec) or 0)
+        if sec >= 3600 then
+            return string.format("%d:%02d:%02d", floor(sec / 3600), floor((sec % 3600) / 60), sec % 60)
+        end
+        return string.format("%02d:%02d", floor(sec / 60), sec % 60)
+    end
+    function WA.Sim.FmtCoin(c)
+        c = floor(tonumber(c) or 0)
+        if c < 0 then c = 0 end
+        local g = floor(c / 10000)
+        local s = floor((c % 10000) / 100)
+        local cc = c % 100
+        if g > 0 then return string.format("%dg %ds", g, s) end
+        if s > 0 then return string.format("%ds %dc", s, cc) end
+        return string.format("%dc", cc)
+    end
+
+    WA.SimUi = { lockBox = {}, ev = {} }
+    function WA.SimUi.Build(page)
+        local U = WA.SimUi
+        U.page = page
+        U.card = CreateFrame("Frame", nil, page, "BackdropTemplate")
+        Panel(U.card, TC.panel, 0.92, 1, 1, TC.line)
+
+        U.title = NewLabel(U.card, "SIMULATOR  |  WHAT IF I HAD A SUMMONER CREW AT THIS SPOT?", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        Tip(U.title, "Summon simulator", "Virtual Wuber market for the selected spot built from your tracked orders/hour, fare and rivals. Nothing in game is cast, clicked or invited - it is a sandbox to test summon/click/sniping setups before you have 3 Warlocks ready.")
+
+        U.prev = Button(U.card, "<", function() if WA.Sim.CyclePlace then WA.Sim.CyclePlace(-1) end end, 28, 24, false, "Previous spot", "Select the previous location.")
+        U.spot = Button(U.card, "SPOT", function() if WA.Sim.CyclePlace then WA.Sim.CyclePlace(1) end end, 200, 24, false, "Target spot", "Spot the simulated crew summons at. Click to cycle places, or use < > and BEST.")
+        U.next = Button(U.card, ">", function() if WA.Sim.CyclePlace then WA.Sim.CyclePlace(1) end end, 28, 24, false, "Next spot", "Select the next location.")
+        U.best = Button(U.card, "BEST", function() if WA.Sim.BestPlace then WA.Sim.BestPlace() end end, 54, 24, false, "Best spot now", "Picks the location with the highest projected gold/hour for the current simulator settings.")
+
+        U.info = NewLabel(U.card, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        Tip(U.info, "Spot data + projection", "Demand = orders per hour from tracked history / live Wuber. Fare = live or last observed fare. Rivals = other drivers at the spot. Est = projected gold/hour with the current simulator toggles.")
+
+        U.autoSummon = Button(U.card, "SUMMON:ON", function()
+            WA.db.sim.autoSummon = not WA.db.sim.autoSummon
+            if WA.Sim.Event then WA.Sim.Event("Auto Summon " .. (WA.db.sim.autoSummon and "ON" or "OFF")) end
+        end, 94, 24, false, "Auto Summon (simulated)", "ON: your crew auto-starts summon casts with no wasted seconds. OFF: manual casts take ~60% longer and sometimes fail.")
+        U.autoClick = Button(U.card, "CLICK:ON", function()
+            WA.db.sim.autoClick = not WA.db.sim.autoClick
+            if WA.Sim.Event then WA.Sim.Event("Auto Click " .. (WA.db.sim.autoClick and "ON" or "OFF")) end
+        end, 84, 24, false, "Auto Click (simulated)", "ON: clicks accept invite / confirm summon instantly (faster invite, no declined invites). OFF: manual clicking has a ~9s invite wait and 25% declines.")
+        U.snipe = Button(U.card, "SNIPE:ON", function()
+            WA.db.sim.snipe = not WA.db.sim.snipe
+            if WA.Sim.Event then WA.Sim.Event("Sniping " .. (WA.db.sim.snipe and "ON" or "OFF")) end
+        end, 78, 24, false, "Snipe mode (simulated)", "ON: periodically snipes the #1 Wuber slot from weak/paper-tiger rivals. Winning a snipe gives +35% order share for 30s and counts in SNIPES.")
+        U.locks = Button(U.card, "LOCKS:3", function()
+            WA.db.sim.locks = (floor(tonumber(WA.db.sim.locks) or 3) % 3) + 1
+            if WA.Sim.Event then WA.Sim.Event("Crew size: " .. WA.db.sim.locks .. " Warlock(s)") end
+        end, 76, 24, false, "Warlocks / locks", "Number of summoners in your crew (1-3). Each lock handles one customer at a time. Click to cycle 1 -> 2 -> 3.")
+        U.speed = Button(U.card, "x4", function()
+            local cur = tonumber(WA.db.sim.speed) or 4
+            local nxt = cur == 1 and 4 or cur == 4 and 16 or cur == 16 and 60 or 1
+            WA.db.sim.speed = nxt
+        end, 46, 24, false, "Simulation speed", "Simulation clock speed: x1 (real time), x4, x16, x60. Click to cycle.")
+
+        for i = 1, 3 do
+            local box = CreateFrame("Frame", nil, U.card, "BackdropTemplate")
+            Panel(box, TC.card, 0.95, 1, 1, TC.line)
+            local lbl = FS(box, "OVERLAY", FONT_SMALL)
+            lbl:SetPoint("TOPLEFT", box, "TOPLEFT", 8, -6)
+            lbl:SetText("LOCK " .. i .. "  IDLE")
+            lbl:SetTextColor(C(TC.white))
+            local bar = CreateFrame("Frame", nil, box, "BackdropTemplate")
+            Panel(bar, TC.ink, 0.9, 1, 1, TC.line)
+            local fill = bar:CreateTexture(nil, "ARTWORK")
+            fill:SetPoint("LEFT", bar, "LEFT", 0, 0)
+            fill:SetHeight(4)
+            fill:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 0.95)
+            box.lbl, box.bar, box.fill = lbl, bar, fill
+            U.lockBox[i] = box
+        end
+
+        U.stats = NewLabel(U.card, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        Tip(U.stats, "Simulated results", "Live running totals of the simulation: sim time, gold earned, summons completed, average gold/hour, orders lost (busy/declined/failed), successful snipes and current rivals.")
+
+        U.run = Button(U.card, "START SIM", function() if WA.Sim.ToggleRun then WA.Sim.ToggleRun() end end, 118, 26, true, "Start / pause simulation", "Runs the simulator in real time (scaled by the speed button). Orders arrive from the spot's demand and are served by your simulated Warlocks.")
+        U.ff = Button(U.card, "SIM 1H", function() if WA.Sim.FastForward then WA.Sim.FastForward(3600) end end, 84, 26, false, "Fast-forward 1 hour", "Instantly simulates one hour at this spot with the current toggles and fills the chart. Great for comparing spots or setups fast.")
+        U.reset = Button(U.card, "RESET", function() if WA.Sim.Reset then WA.Sim.Reset() end end, 70, 26, false, "Reset simulation", "Zero the simulator: gold, summons, locks, chart and event log.")
+
+        U.chart = MakeChart(U.card, 140, 400, { fmt = "coin", name = "Sim gold/h", color = TC.green })
+
+        U.ev[1] = NewLabel(U.card, "", 0.85, 0.82, 0.96, FONT_SMALL)
+        U.ev[2] = NewLabel(U.card, "", 0.72, 0.68, 0.86, FONT_SMALL)
+        U.ev[3] = NewLabel(U.card, "", 0.56, 0.53, 0.68, FONT_SMALL)
+        Tip(U.ev[1], "Simulation log", "Most recent simulated events: summons completed, snipe wins, declined invites, auto-click / auto-summon changes.")
+    end
+    WA.SimUi.Build(p)
+
+    function WA.SimUi.Layout(leftW, inner, h)
+        local U = WA.SimUi
+        if not U.card then return end
+        local cardX = leftW + 10
+        local cardW = math.max(260, inner - leftW - 10)
+        local cardH = math.max(340, h - 4)
+        U.card:ClearAllPoints()
+        U.card:SetPoint("TOPLEFT", U.page, "TOPLEFT", 14 + cardX, -4)
+        U.card:SetSize(cardW, cardH)
+        local iw = math.max(140, cardW - 24)
+        U.title:ClearAllPoints(); U.title:SetPoint("TOPLEFT", U.card, "TOPLEFT", 12, -8); U.title:SetWidth(iw)
+
+        local rowY = -28
+        U.prev:ClearAllPoints(); U.prev:SetPoint("TOPLEFT", U.card, "TOPLEFT", 12, rowY); U.prev:SetSize(28, 24)
+        U.best:ClearAllPoints(); U.best:SetPoint("TOPRIGHT", U.card, "TOPRIGHT", -12, rowY); U.best:SetSize(52, 24)
+        U.next:ClearAllPoints(); U.next:SetPoint("TOPRIGHT", U.card, "TOPRIGHT", -68, rowY); U.next:SetSize(28, 24)
+        local spotX = 12 + 28 + 6
+        local spotW = math.max(70, cardW - spotX - (12 + 52 + 6 + 28 + 6))
+        U.spot:ClearAllPoints(); U.spot:SetPoint("TOPLEFT", U.card, "TOPLEFT", spotX, rowY); U.spot:SetSize(spotW, 24)
+
+        U.info:ClearAllPoints(); U.info:SetPoint("TOPLEFT", U.card, "TOPLEFT", 12, -56); U.info:SetWidth(iw)
+
+        local ty = -78
+        local tx = 12
+        local toggles = { U.autoSummon, U.autoClick, U.snipe, U.locks, U.speed }
+        local widths = { 94, 84, 78, 76, 46 }
+        for i = 1, #toggles do
+            toggles[i]:ClearAllPoints()
+            toggles[i]:SetPoint("TOPLEFT", U.card, "TOPLEFT", tx, ty)
+            toggles[i]:SetSize(widths[i], 24)
+            tx = tx + widths[i] + 6
+        end
+
+        local ly = -110
+        local gap = 6
+        local bw = floor((iw - gap * 2) / 3)
+        for i = 1, 3 do
+            local box = U.lockBox[i]
+            box:ClearAllPoints()
+            box:SetPoint("TOPLEFT", U.card, "TOPLEFT", 12 + (i - 1) * (bw + gap), ly)
+            box:SetSize(bw, 38)
+            box.lbl:SetWidth(bw - 14)
+            box.bar:ClearAllPoints()
+            box.bar:SetPoint("BOTTOMLEFT", box, "BOTTOMLEFT", 7, 7)
+            box.bar:SetSize(bw - 14, 6)
+        end
+
+        local sy = -154
+        U.stats:ClearAllPoints(); U.stats:SetPoint("TOPLEFT", U.card, "TOPLEFT", 12, sy); U.stats:SetWidth(iw)
+
+        local ctrlY = sy - 28
+        U.run:ClearAllPoints(); U.run:SetPoint("TOPLEFT", U.card, "TOPLEFT", 12, ctrlY); U.run:SetSize(118, 26)
+        U.ff:ClearAllPoints(); U.ff:SetPoint("TOPLEFT", U.card, "TOPLEFT", 136, ctrlY); U.ff:SetSize(84, 26)
+        U.reset:ClearAllPoints(); U.reset:SetPoint("TOPLEFT", U.card, "TOPLEFT", 226, ctrlY); U.reset:SetSize(70, 26)
+
+        local chartTop = ctrlY - 30
+        local evSpace = 68
+        local chartH = math.max(60, (cardH - evSpace) + chartTop)
+        U.chart:ClearAllPoints()
+        U.chart:SetPoint("TOPLEFT", U.card, "TOPLEFT", 12, chartTop)
+        U.chart:Resize(iw, chartH)
+
+        U.ev[1]:ClearAllPoints(); U.ev[1]:SetPoint("BOTTOMLEFT", U.card, "BOTTOMLEFT", 12, 40); U.ev[1]:SetWidth(iw)
+        U.ev[2]:ClearAllPoints(); U.ev[2]:SetPoint("BOTTOMLEFT", U.card, "BOTTOMLEFT", 12, 24); U.ev[2]:SetWidth(iw)
+        U.ev[3]:ClearAllPoints(); U.ev[3]:SetPoint("BOTTOMLEFT", U.card, "BOTTOMLEFT", 12, 8); U.ev[3]:SetWidth(iw)
+    end
+
+    function WA.SimUi.Refresh()
+        local U = WA.SimUi
+        local S = WA.Sim
+        local cfg = WA.db.sim
+        if not (U and U.card and WA.Sim.Data and WA.Sim.Project) then return end
+        if WA.Sim.RefreshPlace then WA.Sim.RefreshPlace() end
+        local place = WA.Sim.place or cfg.place or "-"
+        local data = WA.Sim.Data(place)
+        local proj = WA.Sim.Project(cfg, data)
+
+        local shown = tostring(place)
+        if #shown > 22 then shown = shown:sub(1, 21) .. "." end
+        U.spot:SetText("SPOT: " .. shown)
+        U.info.fs:SetFormattedText("Demand %.1f/h  |  Fare %s  |  Rivals %d  |  Wait %d  |  Best hr %s  |  EST %s/h",
+            data.demand or 0, WA.Sim.FmtCoin(data.fare or 0), data.rivals or 0, data.waiting or 0,
+            data.bestHour and string.format("%02d:00", data.bestHour) or "-", WA.Sim.FmtCoin(proj.goldH or 0))
+
+        U.autoSummon:SetText("SUMMON:" .. (cfg.autoSummon and "ON" or "OFF"))
+        U.autoSummon:SetActive(cfg.autoSummon and true or false)
+        U.autoClick:SetText("CLICK:" .. (cfg.autoClick and "ON" or "OFF"))
+        U.autoClick:SetActive(cfg.autoClick and true or false)
+        U.snipe:SetText("SNIPE:" .. (cfg.snipe and "ON" or "OFF"))
+        U.snipe:SetActive(cfg.snipe and true or false)
+        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 3)))
+        U.locks:SetText("LOCKS:" .. locks)
+        U.speed:SetText("x" .. tostring(cfg.speed or 4))
+
+        for i = 1, 3 do
+            local box = U.lockBox[i]
+            local L = S.locks[i] or { stage = 0, t = 0, dur = 0 }
+            local bw = tonumber(box.bar:GetWidth()) or 80
+            if i > locks then
+                box.lbl:SetText("LOCK " .. i .. "  OFF")
+                box.lbl:SetTextColor(C(TC.off))
+                box.fill:SetWidth(0)
+            elseif L.stage == 1 then
+                local pct = L.dur > 0 and math.min(100, floor(100 * (L.t / L.dur))) or 0
+                box.lbl:SetText(string.format("LOCK %d  INVITE %d%%", i, pct))
+                box.lbl:SetTextColor(C(TC.accent))
+                box.fill:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 0.95)
+                box.fill:SetWidth(math.max(1, floor(bw * pct / 100)))
+            elseif L.stage == 2 then
+                local pct = L.dur > 0 and math.min(100, floor(100 * (L.t / L.dur))) or 0
+                box.lbl:SetText(string.format("LOCK %d  SUMMON %d%%", i, pct))
+                box.lbl:SetTextColor(C(TC.gold))
+                box.fill:SetColorTexture(TC.gold[1], TC.gold[2], TC.gold[3], 0.95)
+                box.fill:SetWidth(math.max(1, floor(bw * pct / 100)))
+            else
+                box.lbl:SetText("LOCK " .. i .. "  IDLE")
+                box.lbl:SetTextColor(C(TC.white))
+                box.fill:SetColorTexture(TC.muted[1], TC.muted[2], TC.muted[3], 0.55)
+                box.fill:SetWidth(0)
+            end
+        end
+
+        local rate = S.elapsed > 0 and (S.gold / (S.elapsed / 3600)) or 0
+        U.stats.fs:SetFormattedText("SIM %s | Gold %s | Summons %d | Avg %s/h | Lost %d | Snipes %d | Rivals %d",
+            WA.Sim.FmtTime(S.elapsed), WA.Sim.FmtCoin(S.gold), S.summons or 0, WA.Sim.FmtCoin(rate),
+            S.lost or 0, S.snipes or 0, data.rivals or 0)
+
+        U.run:SetText(cfg.running and "PAUSE" or "START SIM")
+        U.run:SetActive(cfg.running and true or false)
+        U.ff:SetActive(false)
+        U.reset:SetActive(false)
+
+        for i = 1, 3 do
+            local line = (S.events and S.events[i]) or ""
+            U.ev[i].fs:SetText(line)
+        end
+        if S.chartDirty or U._lastPlace ~= place then
+            U.chart:SetData(S.history or {}, "Sim gold/h", "coin")
+            S.chartDirty = false
+            U._lastPlace = place
+        end
+    end
+
+    p.layout = function(w, h)
+        local inner = math.max(200, floor(w - 28))
+        local leftW = math.max(290, math.min(430, floor(inner * 0.44)))
+        st:Resize(leftW)
+        WA.SimUi.Layout(leftW, inner, h)
+    end
 end
 
 ----------------------------------------------------------------- Spot
@@ -2412,6 +2671,9 @@ do
         { "/wt riders     - per-driver summons/hour + Sold (verified summons) + best locations" },
         { "/wt trades [n] - verified-sales leaderboard + recent verified sales" },
         { "/wt verified   - open Verified tab: every verified summon row (time, driver, customer, place, gold)" },
+        { "/wt sim [spot] - open Invite + Summon Simulator at a spot (what-if gold/hour sandbox)" },
+        { "/wt simrun     - start/pause the simulator (auto-summon / auto-click / sniping)" },
+        { "/wt sim1h      - fast-forward 1 simulated hour at the chosen spot" },
         { "/wt snipe - weak #1 spots + paper-tiger crews (crew of 3 but clickers offline / raid full)" },
         { "/wt customers  - live summon customers (status) + paid history" },
         { "/wt spots      - best place + best gold/hour recommendations" },
@@ -5535,6 +5797,371 @@ do
         end
     end
 
+    -- ---------------------------------------------------------- SUMMON SIMULATOR ENGINE
+    -- Sandbox model: estimates the current spot's order demand, fare and rivals from our
+    -- tracked history + live Wuber data, then simulates a crew of 1-3 Warlocks with
+    -- auto-summon, auto-click and sniping toggles. Nothing is cast/clicked/invited in game.
+    function WA.Sim.Places()
+        local S = WA.Sim
+        local now = GetTime()
+        if S._places and S._placesAt and (now - S._placesAt) < 4 then return S._places end
+        local names, seen = {}, {}
+        local function add(pl)
+            if type(pl) == "string" and pl ~= "" and not seen[pl] then
+                seen[pl] = true; names[#names + 1] = pl
+            end
+        end
+        if type(Live.places) ~= "table" or #Live.places == 0 then pcall(Live.Build) end
+        for _, lp in ipairs(Live.places or {}) do add(lp.place) end
+        local tr = Live.Track()
+        if tr then
+            if type(tr.placeHour) == "table" then for pl in pairs(tr.placeHour) do add(pl) end end
+            if type(tr.hod) == "table" then for pl in pairs(tr.hod) do add(pl) end end
+            if type(tr.cur) == "table" and type(tr.cur.places) == "table" then
+                for pl in pairs(tr.cur.places) do add(pl) end
+            end
+        end
+        local hist = Live.Hist()
+        if hist and type(hist.places) == "table" then for pl in pairs(hist.places) do add(pl) end end
+        if Spots and type(Spots.rows) == "table" then
+            for _, r in ipairs(Spots.rows) do add(r.place) end
+        end
+        if #names == 0 then
+            for _, c in ipairs({ "Stormwind", "Orgrimmar", "Ironforge", "Darnassus", "Thunder Bluff", "Undercity" }) do add(c) end
+        end
+        table.sort(names)
+        S._places, S._placesAt = names, now
+        return names
+    end
+
+    function WA.Sim.Data(place)
+        place = (type(place) == "string" and place ~= "") and place or (WA.Sim.place or "-")
+        local tr = Live.Track()
+        local hist = Live.Hist()
+        local hourNow = floor(time() / 3600)
+        local liveRow
+        if type(Live.places) ~= "table" or #Live.places == 0 then pcall(Live.Build) end
+        for _, lp in ipairs(Live.places or {}) do
+            if lp.place == place then liveRow = lp break end
+        end
+        local cplace = (tr and type(tr.cur) == "table" and type(tr.cur.places) == "table") and tr.cur.places[place] or nil
+
+        local demand = 0
+        local hp = hist and type(hist.places) == "table" and hist.places[place] or nil
+        if hp and type(hp.hours) == "table" then
+            local sum, cnt = 0, 0
+            for h = hourNow - 11, hourNow do
+                local b = hp.hours[h]
+                if type(b) == "table" then
+                    sum = sum + (tonumber(b.orders) or 0)
+                    cnt = cnt + 1
+                end
+            end
+            if cnt > 0 then demand = sum / cnt end
+        end
+        if liveRow then
+            local ask = tonumber(liveRow.askedHour) or 0
+            if ask > demand then demand = ask end
+            local w = tonumber(liveRow.waiting) or 0
+            if w > 0 and w * 4 > demand then demand = w * 4 end
+            local ord24 = tonumber(liveRow.orders) or 0
+            if ord24 / 24 > demand then demand = ord24 / 24 end
+        end
+        if cplace then
+            local o = tonumber(cplace.orders) or 0
+            if o > demand then demand = o end
+        end
+        if demand <= 0 then demand = 8 end
+
+        local fare = 0
+        if liveRow then fare = tonumber(liveRow.mid) or tonumber(liveRow.lo) or 0 end
+        if fare <= 0 and cplace then fare = tonumber(cplace.price) or 0 end
+        if fare <= 0 and type(tr.trades) == "table" then
+            for i = #tr.trades, Max(1, #tr.trades - 120), -1 do
+                local e = tr.trades[i]
+                if type(e) == "table" and (e.place == place or e.to == place) and (tonumber(e.price) or 0) > 0 then
+                    fare = tonumber(e.price); break
+                end
+            end
+        end
+        if fare <= 0 and liveRow then fare = tonumber(liveRow.lo) or 0 end
+        if fare <= 0 then fare = 20000 end
+
+        local rivals = 0
+        if liveRow then
+            rivals = Max(tonumber(liveRow.open) or 0, tonumber(liveRow.drivers) or 0)
+            if rivals == 0 then rivals = tonumber(liveRow.busy) or 0 end
+        end
+        if rivals == 0 and cplace then
+            rivals = Max(tonumber(cplace.open) or 0, tonumber(cplace.drivers) or 0)
+        end
+
+        local waiting = liveRow and (tonumber(liveRow.waiting) or 0) or (cplace and tonumber(cplace.waiting) or 0)
+        local bestHour
+        if Spots and type(Spots.rows) == "table" then
+            for _, sr in ipairs(Spots.rows) do
+                if sr.place == place then bestHour = sr.bestHour; break end
+            end
+        end
+        if bestHour == nil then bestHour = tonumber(date("%H", time())) or 0 end
+
+        return { place = place, demand = demand, fare = fare, rivals = rivals,
+                 waiting = waiting, bestHour = bestHour }
+    end
+
+    function WA.Sim.Project(cfg, data)
+        cfg = cfg or WA.db.sim
+        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 3)))
+        local clickRate = tonumber(cfg.clickRate) or 10
+        local inviteDur = cfg.autoClick and math.max(1.0, 5.5 - clickRate * 0.3) or 9
+        local summonDur = tonumber(cfg.summonTime) or 10
+        if not cfg.autoSummon then summonDur = summonDur * 1.6 end
+        local cycle = inviteDur + summonDur + 0.6
+        local success = (cfg.autoClick and 1 or 0.75) * (cfg.autoSummon and 1 or 0.88)
+        local capacity = locks * (3600 / cycle) * success
+        local weight = locks * (cfg.snipe and 1.35 or 1) * (cfg.autoClick and 1.05 or 0.85)
+        local rivals = math.max(0, tonumber(data.rivals) or 0)
+        local share = rivals > 0 and (weight / (rivals + weight)) or 1
+        if cfg.snipe then share = math.min(0.95, share * 1.25) end
+        local served = math.min(capacity, (tonumber(data.demand) or 0) * share)
+        return { served = served, goldH = served * (tonumber(data.fare) or 0),
+                 share = share, capacity = capacity, cycle = cycle }
+    end
+
+    function WA.Sim.Event(text)
+        local S = WA.Sim
+        S.events = S.events or {}
+        tinsert(S.events, 1, string.format("[%s] %s", WA.Sim.FmtTime(S.elapsed or 0), tostring(text)))
+        while #S.events > 5 do tremove(S.events) end
+    end
+
+    function WA.Sim.RefreshPlace()
+        local S = WA.Sim
+        local cfg = WA.db.sim
+        local list = WA.Sim.Places()
+        local place = cfg.place
+        local valid = false
+        for _, pl in ipairs(list) do if pl == place then valid = true break end end
+        if not valid then
+            if Spots and Spots.sel then
+                for _, pl in ipairs(list) do if pl == Spots.sel then place = Spots.sel; break end end
+            end
+            local ok = false
+            for _, pl in ipairs(list) do if pl == place then ok = true break end end
+            if not ok then place = list[1] or "Stormwind" end
+            cfg.place = place
+        end
+        if S.place ~= place then
+            S.place = place
+            if S.elapsed and S.elapsed > 0 then WA.Sim.Reset() end
+        end
+        S.place = place
+        return place
+    end
+
+    function WA.Sim.SetPlace(place)
+        if type(place) ~= "string" or place == "" then return end
+        WA.db.sim.place = place
+        WA.Sim.place = place
+        WA.Sim.Reset()
+        WA.Sim.Event("Spot: " .. place)
+        WA.Sim._placesAt = nil
+    end
+
+    function WA.Sim.CyclePlace(dir)
+        local list = WA.Sim.Places()
+        if #list == 0 then return end
+        WA.Sim.RefreshPlace()
+        local cur = WA.Sim.place
+        local idx = 1
+        for i, pl in ipairs(list) do if pl == cur then idx = i break end end
+        idx = (idx - 1 + (tonumber(dir) or 1)) % #list + 1
+        WA.Sim.SetPlace(list[idx])
+    end
+
+    function WA.Sim.BestPlace()
+        local list = WA.Sim.Places()
+        local cfg = WA.db.sim
+        local best, bestG
+        for _, pl in ipairs(list) do
+            local proj = WA.Sim.Project(cfg, WA.Sim.Data(pl))
+            if not bestG or proj.goldH > bestG then best, bestG = pl, proj.goldH end
+        end
+        if best then
+            WA.Sim.SetPlace(best)
+            WA.Sim.Event(string.format("Best spot: %s (%s/h)", best, WA.Sim.FmtCoin(bestG or 0)))
+        end
+    end
+
+    function WA.Sim.Reset()
+        local S = WA.Sim
+        for i = 1, 3 do S.locks[i] = { stage = 0, t = 0, dur = 0, fare = 0 } end
+        S.elapsed, S.gold, S.summons, S.lost, S.snipes, S.orders = 0, 0, 0, 0, 0, 0
+        S.orderAcc, S.snipeTimer, S.snipeBoostUntil = 0, 18, nil
+        S.sampleAt, S.sampleGold, S.smoothRate = 0, 0, nil
+        S.history, S.events = {}, {}
+        S.chartDirty = true
+        if WA.db and WA.db.sim then WA.db.sim.running = false end
+    end
+
+    function WA.Sim.ToggleRun()
+        WA.Sim.RefreshPlace()
+        local cfg = WA.db.sim
+        cfg.running = not cfg.running
+        if cfg.running then
+            WA.Sim.Event("Sim started at " .. tostring(WA.Sim.place))
+        else
+            WA.Sim.Event("Sim paused")
+        end
+    end
+
+    function WA.Sim.Advance(dt)
+        local S = WA.Sim
+        local cfg = WA.db.sim
+        dt = tonumber(dt) or 0
+        if dt <= 0 then return end
+        local place = WA.Sim.RefreshPlace()
+        local data = WA.Sim.Data(place)
+        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 3)))
+        local summonTime = tonumber(cfg.summonTime) or 10
+
+        S.elapsed = (S.elapsed or 0) + dt
+        if S.snipeBoostUntil and S.elapsed >= S.snipeBoostUntil then S.snipeBoostUntil = nil end
+
+        -- progress each Warlock lock: 1 = invite/accept, 2 = summon cast
+        for i = 1, 3 do
+            local L = S.locks[i]
+            if not L then L = { stage = 0, t = 0, dur = 0 }; S.locks[i] = L end
+            if i > locks then
+                L.stage, L.t, L.dur = 0, 0, 0
+            elseif L.stage > 0 then
+                L.t = L.t + dt
+                if L.t >= L.dur then
+                    if L.stage == 1 then
+                        if cfg.autoClick or math.random() >= 0.25 then
+                            L.stage = 2
+                            L.t = 0
+                            L.dur = cfg.autoSummon and summonTime or summonTime * 1.6
+                            if not cfg.autoClick then WA.Sim.Event("Manual click accepted invite (lock " .. i .. ")") end
+                        else
+                            L.stage, L.t, L.dur = 0, 0, 0
+                            S.lost = (S.lost or 0) + 1
+                            WA.Sim.Event("Invite declined - no auto-click (lock " .. i .. ")")
+                        end
+                    else
+                        local failed = (not cfg.autoSummon) and math.random() < 0.12
+                        if failed then
+                            S.lost = (S.lost or 0) + 1
+                            WA.Sim.Event("Summon failed - manual cast (lock " .. i .. ")")
+                        else
+                            S.gold = (S.gold or 0) + (tonumber(L.fare) or 0)
+                            S.summons = (S.summons or 0) + 1
+                            WA.Sim.Event(string.format("+%s  summon #%d (lock %d)",
+                                WA.Sim.FmtCoin(L.fare or 0), S.summons, i))
+                        end
+                        L.stage, L.t, L.dur = 0, 0, 0
+                    end
+                end
+            end
+        end
+
+        -- sniping simulation: periodically contest the #1 slot
+        if cfg.snipe and (tonumber(data.rivals) or 0) > 0 then
+            S.snipeTimer = (S.snipeTimer or 0) - dt
+            if S.snipeTimer <= 0 then
+                local chance = math.min(0.85, 0.45 + 0.12 * locks + ((data.waiting or 0) > 0 and 0.1 or 0))
+                if math.random() < chance then
+                    S.snipes = (S.snipes or 0) + 1
+                    S.snipeBoostUntil = S.elapsed + 30
+                    WA.Sim.Event("SNIPE won: stole #1 slot (+35% orders 30s)")
+                else
+                    WA.Sim.Event("Snipe failed: rival held rank")
+                end
+                S.snipeTimer = 22 + math.random() * 22
+            end
+        else
+            S.snipeTimer = 12
+        end
+
+        -- customer orders arrive from the spot's demand/hour
+        S.orderAcc = (S.orderAcc or 0) + (tonumber(data.demand) or 0) / 3600 * dt
+        while S.orderAcc >= 1 do
+            S.orderAcc = S.orderAcc - 1
+            S.orders = (S.orders or 0) + 1
+            local weight = locks * (cfg.snipe and 1.35 or 1) * (S.snipeBoostUntil and 1.5 or 1)
+            local rivals = math.max(0, tonumber(data.rivals) or 0)
+            local pOurs = rivals > 0 and (weight / (rivals + weight)) or 1
+            if math.random() < pOurs then
+                local free
+                for i = 1, locks do
+                    if S.locks[i].stage == 0 then free = i break end
+                end
+                if free then
+                    local L = S.locks[free]
+                    L.stage = 1
+                    L.t = 0
+                    L.fare = data.fare or 0
+                    local clickRate = tonumber(cfg.clickRate) or 10
+                    L.dur = cfg.autoClick and math.max(1.0, 5.5 - clickRate * 0.3) or 9
+                else
+                    S.lost = (S.lost or 0) + 1 -- all locks busy, customer went elsewhere
+                end
+            end
+        end
+
+        -- rolling sim gold/hour chart sample every 30 simulated seconds
+        if not S.sampleAt then S.sampleAt, S.sampleGold = 0, 0 end
+        while S.elapsed - S.sampleAt >= 30 do
+            local made = (S.gold or 0) - (S.sampleGold or 0)
+            local rate = made * (3600 / 30)
+            S.smoothRate = S.smoothRate and (S.smoothRate * 0.55 + rate * 0.45) or rate
+            S.sampleGold = S.gold or 0
+            S.sampleAt = S.sampleAt + 30
+            S.history = S.history or {}
+            S.history[#S.history + 1] = {
+                v = S.smoothRate,
+                label = WA.Sim.FmtTime(S.sampleAt),
+                tip = string.format("t=%s | rate %s/h | gold %s | summons %d | lost %d | snipes %d",
+                    WA.Sim.FmtTime(S.sampleAt), WA.Sim.FmtCoin(S.smoothRate), WA.Sim.FmtCoin(S.gold or 0),
+                    S.summons or 0, S.lost or 0, S.snipes or 0),
+            }
+            while #S.history > 60 do tremove(S.history, 1) end
+            S.chartDirty = true
+        end
+    end
+
+    function WA.Sim.RealTick(dt)
+        local cfg = WA.db.sim
+        local S = WA.Sim
+        if not cfg or not cfg.running then return end
+        if frame and not frame:IsShown() then return end
+        local rem = (tonumber(dt) or 0.25) * (tonumber(cfg.speed) or 4)
+        while rem > 0 do
+            local st = rem < 1 and rem or 1
+            S.Advance(st)
+            rem = rem - st
+        end
+    end
+
+    function WA.Sim.FastForward(seconds)
+        WA.Sim.RefreshPlace()
+        local cfg = WA.db.sim
+        local was = cfg.running
+        cfg.running = false
+        seconds = tonumber(seconds) or 3600
+        local step = 5
+        local left = seconds
+        while left > 0 do
+            local st = left < step and left or step
+            WA.Sim.Advance(st)
+            left = left - st
+        end
+        cfg.running = was
+        WA.Sim.Event(string.format("Fast-forward %s: %s, %d summons, %d lost, %d snipes",
+            WA.Sim.FmtTime(seconds), WA.Sim.FmtCoin(WA.Sim.gold or 0),
+            WA.Sim.summons or 0, WA.Sim.lost or 0, WA.Sim.snipes or 0))
+    end
+
     -- ---------------------------------------------------------- timers/events
     WA.EventFrame:RegisterEvent("PLAYER_MONEY")
     WA.On("PLAYER_MONEY", function()
@@ -5552,6 +6179,9 @@ do
         if custPage and custPage:IsShown() then Customers.Refresh() end
         local vp = WA.Verified and WA.Verified.page
         if vp and vp:IsShown() then WA.Verified.Refresh() end
+    end)
+    WA.Every(0.25, function()
+        if WA.Sim and WA.Sim.RealTick then WA.Sim.RealTick(0.25) end
     end)
 end
 
@@ -5734,11 +6364,24 @@ SlashCmdList["WUBERTABLET"] = function(msg)
     if cmd == "customers" or cmd == "cust" then frame:Show(); ShowTab("Customers"); UI.Refresh(); return end
     if cmd == "verified" then frame:Show(); ShowTab("Verified"); UI.Refresh(); return end
     if cmd == "verifiedprint" then WA.Verified.Print() return end
+    if cmd == "sim" then
+        frame:Show(); ShowTab("Invite"); UI.Refresh()
+        if arg ~= "" and WA.Sim.SetPlace then WA.Sim.SetPlace(arg) end
+        return
+    end
+    if cmd == "simrun" then
+        if WA.Sim.ToggleRun then WA.Sim.ToggleRun() end
+        frame:Show(); ShowTab("Invite"); UI.Refresh(); return
+    end
+    if cmd == "sim1h" then
+        if WA.Sim.FastForward then WA.Sim.FastForward(3600) end
+        frame:Show(); ShowTab("Invite"); UI.Refresh(); return
+    end
     if cmd == "places"  then Live.PrintPlaces() return end
     if cmd == "drivers" then Live.PrintDrivers() return end
     if cmd == "trades" or cmd == "sales" then Live.PrintTrades(arg) return end
     if cmd == "snipe" then Live.PrintSnipe() return end
-    WA.Print("commands: on off scan probe detect go now invite live crew riders verified customers spots best places drivers trades snipe record play reset")
+    WA.Print("commands: on off scan probe detect go now invite live crew riders verified customers spots best places drivers trades snipe sim [spot] simrun sim1h record play reset")
 end
 
 ---------------------------------------------------------------- init

@@ -6,7 +6,7 @@ and replaying Wuber's own calls.
 
 Single file, no libraries, no dependencies besides Wuber itself.
 
-## Tablet UI (v1.5.2)
+## Tablet UI (v1.5.2, upgraded Invite + Summon Simulator in v1.7.0)
 
 - WuberTablet is the **tablet companion** to Wuber's mobile-phone driver UI: it uses the same
   Inter fonts (`Wuber\Media\fonts`), the same night-violet / gold palette, pill tabs and flat
@@ -85,6 +85,29 @@ counter** — the `N verified summons` Wuber shows when you hover a rider (drive
   names. `/wt verified` opens the tab, `/wt verifiedprint` prints recent rows.
 
 ## What it does
+
+### Invite tab + Summon Simulator (v1.7.0)
+The Invite tab is now a two-column tablet layout: invite engine settings on the left and a
+**live Summon Simulator** card on the right.
+
+**Simulator card**
+- **Target spot** picker (< / > / BEST) using your tracked places, live Wuber places and history.
+  **BEST** scans every known spot and picks the highest projected gold/hour for the current
+  settings.
+- **Spot data + projection**: demand orders/hour, fare, rivals, waiting customers, best hour and
+  **EST gold/hour** for the chosen crew setup.
+- **Toggles** (all simulated, nothing is cast/clicked/invited in game):
+  - **SUMMON:ON/OFF** — auto-summon cast speed vs manual casts (~60% slower + occasional fails).
+  - **CLICK:ON/OFF** — auto-click invite/confirm speed vs manual (~9s invites + 25% declines).
+  - **SNIPE:ON/OFF** — periodically contests the #1 slot; a win gives +35% order share for 30s
+    and counts in SNIPES.
+  - **LOCKS:1-3** — number of Warlocks in your simulated crew (each handles one customer).
+  - **x1 / x4 / x16 / x60** — simulation clock speed.
+- **Lock cards**: three Warlock lock panels showing IDLE / INVITE % / SUMMON % with moving bars.
+- **Live stats**: sim time, gold, summons, average gold/hour, lost orders, snipes won, rivals.
+- **TradingView-style chart**: rolling simulated gold/hour (hover points for details).
+- **Controls**: START/PAUSE simulation in real time, **SIM 1H** instant 1-hour projection, RESET.
+- **Event log**: last simulated events (summons completed, snipe wins/fails, declined invites).
 
 ### 1. Fast invites
 - Bulk-invites players from several sources at a controlled **rate per second** (with burst).
@@ -206,6 +229,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 /wt trades [driver]   print verified-sales leaderboard + recent sales (or one driver's last 20)
 /wt verified           open the Verified tab (one row per verified summon: time, driver, customer, place, fare, gold)
 /wt verifiedprint      print recent verified-summon rows to chat
+/wt sim [spot]         open Invite tab + Summon Simulator at a spot
+/wt simrun             start / pause the simulator
+/wt sim1h              fast-forward 1 simulated hour at the chosen spot
 /wt customers | cust   open the Customers tab (live status + paid history)
 /wt spots | best       open the Spots tab (best place, best hours, your gold)
 /wt places             print top places with orders/competition/demand
