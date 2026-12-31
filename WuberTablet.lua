@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.7.1"
+WA.Name, WA.Version = ADDON_NAME, "1.7.2"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -276,7 +276,7 @@ local DEFAULTS = {
     },
 
     play = { delay = 0.05, count = 5, loop = false },
-    sim  = { place = "", locks = 3, summonTime = 10, clickRate = 10, speed = 30,
+    sim  = { place = "", locks = 3, summonTime = 10, clickRate = 10, speed = 1,
              autoSummon = true, autoClick = true, snipe = true, running = false },
     ui   = { minimap = true, w = 1040, h = 720 },
 }
@@ -326,10 +326,14 @@ function WA.InitDB()
         WA.db.hook.enabled = false
         WuberTabletDB.schema = 5
     end
-    -- schema 6: simulator default speed 30x (v1.7.1) so START SIM visibly runs right away
+    -- schema 6: simulator speed bump (v1.7.1)
     if (tonumber(WuberTabletDB.schema) or 1) < 6 then
-        if WA.db.sim then WA.db.sim.speed = 30 end
         WuberTabletDB.schema = 6
+    end
+    -- schema 7: simulator runs in REAL TIME (x1) only; SIM 1H is the explicit fast-forward projection
+    if (tonumber(WuberTabletDB.schema) or 1) < 7 then
+        if WA.db.sim then WA.db.sim.speed = 1 end
+        WuberTabletDB.schema = 7
     end
     WA._profileKey = key
     BuildSkipSet()
@@ -2316,12 +2320,6 @@ do
             WA.db.sim.locks = (floor(tonumber(WA.db.sim.locks) or 3) % 3) + 1
             if WA.Sim.Event then WA.Sim.Event("Crew size: " .. WA.db.sim.locks .. " Warlock(s)") end
         end, 76, 24, false, "Warlocks / locks", "Number of summoners in your crew (1-3). Each lock handles one customer at a time. Click to cycle 1 -> 2 -> 3.")
-        U.speed = Button(U.card, "x30", function()
-            local cur = tonumber(WA.db.sim.speed) or 30
-            local nxt = cur == 1 and 10 or cur == 10 and 30 or cur == 30 and 120 or 1
-            WA.db.sim.speed = nxt
-        end, 46, 24, false, "Simulation speed", "Simulation clock speed: x1 (real time), x10, x30, x120. Click to cycle.")
-
         for i = 1, 3 do
             local box = CreateFrame("Frame", nil, U.card, "BackdropTemplate")
             Panel(box, TC.card, 0.95, 1, 1, TC.line)
@@ -2342,7 +2340,7 @@ do
         U.stats = NewLabel(U.card, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
         Tip(U.stats, "Simulated results", "Live running totals of the simulation: sim time, gold earned, summons completed, average gold/hour, orders lost (busy/declined/failed), successful snipes and current rivals.")
 
-        U.run = Button(U.card, "START SIM", function() if WA.Sim.ToggleRun then WA.Sim.ToggleRun() end end, 118, 26, true, "Start / pause simulation", "Runs the simulator in real time (scaled by the speed button). Orders arrive from the spot's demand and are served by your simulated Warlocks.")
+        U.run = Button(U.card, "START SIM", function() if WA.Sim.ToggleRun then WA.Sim.ToggleRun() end end, 118, 26, true, "Start / pause simulation", "Runs the simulator in real time (1x clock). Orders arrive from the spot's demand and are served by your simulated Warlocks.")
         U.ff = Button(U.card, "SIM 1H", function() if WA.Sim.FastForward then WA.Sim.FastForward(3600) end end, 84, 26, false, "Fast-forward 1 hour", "Instantly simulates one hour at this spot with the current toggles and fills the chart. Great for comparing spots or setups fast.")
         U.reset = Button(U.card, "RESET", function() if WA.Sim.Reset then WA.Sim.Reset() end end, 70, 26, false, "Reset simulation", "Zero the simulator: gold, summons, locks, chart and event log.")
 
@@ -2379,8 +2377,8 @@ do
 
         local ty = -78
         local tx = 12
-        local toggles = { U.autoSummon, U.autoClick, U.snipe, U.locks, U.speed }
-        local widths = { 94, 84, 78, 76, 46 }
+        local toggles = { U.autoSummon, U.autoClick, U.snipe, U.locks }
+        local widths = { 98, 88, 82, 80 }
         for i = 1, #toggles do
             toggles[i]:ClearAllPoints()
             toggles[i]:SetPoint("TOPLEFT", U.card, "TOPLEFT", tx, ty)
@@ -2447,7 +2445,6 @@ do
         U.snipe:SetActive(cfg.snipe and true or false)
         local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 3)))
         U.locks:SetText("LOCKS:" .. locks)
-        U.speed:SetText("x" .. tostring(cfg.speed or 4))
 
         for i = 1, 3 do
             local box = U.lockBox[i]
@@ -2478,7 +2475,7 @@ do
         end
 
         local rate = S.elapsed > 0 and (S.gold / (S.elapsed / 3600)) or 0
-        U.stats.fs:SetFormattedText("SIM %s | Gold %s | Summons %d | Avg %s/h | Lost %d | Snipes %d | Rivals %d",
+        U.stats.fs:SetFormattedText("REAL TIME %s | Gold %s | Summons %d | Avg %s/h | Lost %d | Snipes %d | Rivals %d",
             WA.Sim.FmtTime(S.elapsed), WA.Sim.FmtCoin(S.gold), S.summons or 0, WA.Sim.FmtCoin(rate),
             S.lost or 0, S.snipes or 0, data.rivals or 0)
 
@@ -6146,7 +6143,8 @@ do
         local S = WA.Sim
         if not cfg or not cfg.running then return end
         if frame and not frame:IsShown() then return end
-        local rem = (tonumber(dt) or 0.25) * (tonumber(cfg.speed) or 4)
+        -- Always 1:1 real time. (Use SIM 1H for an instant projection.)
+        local rem = tonumber(dt) or 0.25
         while rem > 0 do
             local st = rem < 1 and rem or 1
             S.Advance(st)
