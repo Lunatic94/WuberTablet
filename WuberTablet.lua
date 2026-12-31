@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.8.0"
+WA.Name, WA.Version = ADDON_NAME, "1.9.0"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -276,6 +276,13 @@ local DEFAULTS = {
     },
 
     play = { delay = 0.05, count = 5, loop = false },
+    sniper = {
+        enabled    = true,   -- aggressive public-chat sniper: instant whisper + invite on summon requests
+        whisper    = true,
+        invite     = true,
+        gap        = 0.75,   -- min seconds between whisper-backs (chat throttle safety)
+        repeatMins = 3,      -- whisper the same asker again after this many minutes
+    },
     sim  = { place = "", locks = 1, clickers = 2, summonTime = 10, clickRate = 10, speed = 1,
              autoSummon = true, autoClick = true, snipe = true, running = false },
     ui   = { minimap = true, w = 1040, h = 720 },
@@ -343,6 +350,13 @@ function WA.InitDB()
             WA.db.sim.snipe = true
         end
         WuberTabletDB.schema = 8
+    end
+    -- schema 9: aggressive sniper ON (public-chat insta-whisper + invite) and sim sniping ON
+    if (tonumber(WuberTabletDB.schema) or 1) < 9 then
+        if type(WA.db.sniper) ~= "table" then WA.db.sniper = WA.Copy(DEFAULTS.sniper) end
+        WA.db.sniper.enabled = true
+        if WA.db.sim then WA.db.sim.snipe = true end
+        WuberTabletDB.schema = 9
     end
     WA._profileKey = key
     BuildSkipSet()
@@ -774,9 +788,152 @@ WA.Register({
             })
             WA.LogAdd("auto-accept: |cff33E07A" .. tostring(who) .. "|r")
         end)
-        WA.On("CHAT_MSG_WHISPER",        function(_, t, s) ParseNames(t); if s then Inv.Add(s) end end)
-        WA.On("CHAT_MSG_WHISPER_INFORM", function(_, t, d) ParseNames(t); if d then Inv.Add(d) end end)
+        WA.On("CHAT_MSG_WHISPER",        function(text, sender) ParseNames(text); if sender then Inv.Add(sender) end end)
+        WA.On("CHAT_MSG_WHISPER_INFORM", function(text, dest) ParseNames(text); if dest then Inv.Add(dest) end end)
         self.ticker = WA.Every(math.max(WA.db.invite.tick, 0.02), function() Inv.Flush() end)
+    end,
+})
+
+--=======================================================================
+--  AGGRESSIVE SNIPER
+--  Watches public chat (channel / say / yell) for summon requests, then
+--  instantly whispers the rider and queues an invite. No hooks, no /run,
+--  no protected calls. Wuber's own AutoReply is deliberately slow (1 per
+--  asker per hour and one-driver turns); this sniper grabs every request
+--  it can serve at our current spot first.
+--=======================================================================
+WA.Sniper = {
+    seen = {},             -- [lower name] = time last whispered
+    lastWhisper = 0,
+    whispers = 0,          -- whisper-backs sent
+    invites = 0,           -- sniped riders queued for invite
+    hits = 0,              -- summon requests matched
+    last = "",             -- last sniped rider / text
+}
+
+function WA.Sniper.PlaceHere()
+    local W = _G.Wuber
+    if type(W) == "table" and type(W.DestHere) == "function" then
+        local ok, place = pcall(W.DestHere)
+        if ok and type(place) == "string" and place ~= "" then return place end
+    end
+    if WA.Sim and type(WA.Sim.place) == "string" and WA.Sim.place ~= "" then return WA.Sim.place end
+    return nil
+end
+
+function WA.Sniper.LooksLikeRequest(text)
+    local low = strlower(tostring(text or ""))
+    if #low < 4 then return false end
+    local mentions = low:find("summon", 1, true) or low:find("summoner", 1, true)
+        or ((low:find("portal", 1, true) or low:find("lock", 1, true)) and (low:find("need", 1, true) or low:find("lf", 1, true) or low:find("any", 1, true) or low:find("pls", 1, true)))
+    if not mentions then return false end
+    -- driver advertisements / service spam: never treat as a rider request
+    local ads = { "wts", "selling", "offering", "summoning service", "summon service", "summoner here",
+        "portal up", "i can summon", "we can summon", "i'm summoning", "im summoning",
+        "summoning at", "summoning now", "my lock", "cheap summon", "free summon", "summon available",
+        "lf driver", "lfg driver", "need driver", "looking for driver" }
+    for i = 1, #ads do if low:find(ads[i], 1, true) then return false end end
+    local request = low:find("lf ", 1, true) or low:find("lfg", 1, true) or low:find("looking for", 1, true)
+        or low:find("need", 1, true) or low:find("wtb", 1, true) or low:find("any", 1, true)
+        or low:find("can someone", 1, true) or low:find("can anyone", 1, true) or low:find("anyone", 1, true)
+        or low:find("pls", 1, true) or low:find("plz", 1, true) or low:find("please", 1, true)
+        or low:find("invite", 1, true) or low:find("summon me", 1, true) or low:find("summon?", 1, true)
+        or low:match("summon[%s%?%!%.]*$") or low:match("^summon") or low:match("^sum ") or low:match("^sum%?")
+    return request and true or false
+end
+
+function WA.Sniper.SamePlace(reqPlace, myPlace)
+    if type(reqPlace) == "table" then reqPlace = reqPlace.name end
+    if type(reqPlace) ~= "string" or reqPlace == "" then return true end -- generic "summon me" request
+    if type(myPlace) ~= "string" or myPlace == "" then return true end
+    local W = _G.Wuber
+    if type(W) == "table" and type(W.SamePlace) == "function" then
+        local ok, same = pcall(W.SamePlace, reqPlace, myPlace)
+        if ok and same then return true end
+    end
+    local a = strlower(gsub(reqPlace, "[^%w%s]", "")); local b = strlower(gsub(myPlace, "[^%w%s]", ""))
+    return a == b or a:find(b, 1, true) ~= nil or b:find(a, 1, true) ~= nil
+end
+
+function WA.Sniper.Handle(text, sender, channel)
+    local cfg = WA.db and WA.db.sniper
+    if not (WA.db and WA.db.enabled and cfg and cfg.enabled) then return end
+    if type(sender) ~= "string" or sender == "" then return end
+    local me = (WA.PlayerInfo and WA.PlayerInfo() or {})
+    local key = strlower(gsub(sender, "%-.*$", ""))
+    if key == "" or key == strlower(me.name or "") then return end
+    if not WA.Sniper.LooksLikeRequest(text) then return end
+
+    -- what place is the rider asking for, and where can we summon?
+    local reqPlace
+    local W = _G.Wuber
+    if type(W) == "table" and type(W.PlaceFromWords) == "function" then
+        local ok, place = pcall(W.PlaceFromWords, text)
+        if ok and type(place) == "table" then reqPlace = place.name end
+    end
+    local myPlace = WA.Sniper.PlaceHere()
+    if not WA.Sniper.SamePlace(reqPlace, myPlace) then return end
+
+    local now = GetTime()
+    WA.Sniper.hits = (WA.Sniper.hits or 0) + 1
+    WA.Sniper.last = tostring(sender) .. (myPlace and (" @ " .. tostring(myPlace)) or "")
+
+    -- invite first (fastest possible grab), then whisper if the throttle allows
+    if cfg.invite then
+        Inv.Add(sender)
+        Inv.Flush()
+        WA.Sniper.invites = (WA.Sniper.invites or 0) + 1
+    end
+    if cfg.whisper and _G.SendChatMessage then
+        local repeatSec = math.max(30, (tonumber(cfg.repeatMins) or 3) * 60)
+        local gap = math.max(0, tonumber(cfg.gap) or 0.75)
+        local prev = WA.Sniper.seen[key]
+        if (not prev or now - prev >= repeatSec) and (now - (WA.Sniper.lastWhisper or 0) >= gap) then
+            local place = myPlace or (reqPlace and reqPlace.name) or "your spot"
+            local short = place
+            if type(W) == "table" and type(W.PlaceLabel) == "function" then
+                local ok, lbl = pcall(W.PlaceLabel, place)
+                if ok and type(lbl) == "string" then short = lbl end
+            end
+            local fare = 0
+            if WA.Sim and type(WA.Sim.Data) == "function" and myPlace then
+                local ok, d = pcall(WA.Sim.Data, myPlace)
+                if ok and type(d) == "table" then fare = tonumber(d.fare) or 0 end
+            end
+            local coin = (fare > 0 and WA.Sim and type(WA.Sim.FmtCoin) == "function") and WA.Sim.FmtCoin(fare) or nil
+            local line
+            if coin then
+                line = string.format("I'm at %s and can summon you right now for %s. Invite sent - accept and whisper me 'summon'.", short, coin)
+            else
+                line = string.format("I'm at %s and can summon you right now. Invite sent - accept and whisper me 'summon'.", short)
+            end
+            if #line > 240 then line = line:sub(1, 237) .. "..." end
+            local okSend = pcall(_G.SendChatMessage, line, "WHISPER", nil, sender)
+            if okSend then
+                WA.Sniper.seen[key] = now
+                WA.Sniper.lastWhisper = now
+                WA.Sniper.whispers = (WA.Sniper.whispers or 0) + 1
+            end
+        end
+    end
+end
+
+WA.Register({
+    name = "Sniper",
+    Init = function()
+        WA.EventFrame:RegisterEvent("CHAT_MSG_CHANNEL")
+        WA.EventFrame:RegisterEvent("CHAT_MSG_SAY")
+        WA.EventFrame:RegisterEvent("CHAT_MSG_YELL")
+        WA.On("CHAT_MSG_CHANNEL", function(text, sender, _, channel)
+            if type(channel) ~= "string" or channel == "" then WA.Sniper.Handle(text, sender, channel); return end
+            local low = strlower(channel)
+            if low:find("trade", 1, true) or low:find("general", 1, true) or low:find("lookingforgroup", 1, true)
+                or low:find("lfg", 1, true) or low:find("world", 1, true) or low:find("summon", 1, true) then
+                WA.Sniper.Handle(text, sender, channel)
+            end
+        end)
+        WA.On("CHAT_MSG_SAY", function(text, sender) WA.Sniper.Handle(text, sender, "say") end)
+        WA.On("CHAT_MSG_YELL", function(text, sender) WA.Sniper.Handle(text, sender, "yell") end)
     end,
 })
 
@@ -2261,13 +2418,17 @@ do
 
     r = st.Add(20)
     invStat = NewLabel(r, "", 0.7, 0.85, 1)
-    r = st.Add(20)
-    local simTip = NewLabel(r, "SIMULATOR -> what if I had a summoner crew at a spot? test auto-summon, auto-click and sniping.", 0.72, 0.68, 0.86, FONT_SMALL)
-    Tip(simTip, "Summon simulator", "Runs a virtual Wuber market at the chosen spot using your tracked demand, fares and rivals. It never invites, casts or clicks in game - it only simulates outcomes so you can test before you have 3 Warlocks ready.")
+    r = st.Add(26)
+    local cbSniper = CheckBox(r, "AGGRESSIVE SNIPER: insta-whisper + invite summon requests",
+        function() return WA.db.sniper.enabled end, function(v) WA.db.sniper.enabled = v end)
+    Tip(cbSniper, "Aggressive sniper", "ON: watches Trade/General/LFG/World plus Say/Yell for summon requests at your spot and instantly whispers the rider + queues an invite. Re-whispers the same asker every few minutes instead of Wuber's once-per-hour/turn rules. Toggle with /wt sniper on | off.")
 
     UI.RefreshInvite = function()
-        invStat.fs:SetFormattedText("queue: %d | sent: %d | actual: %.1f/sec | group: %d",
-            #Inv.queue, Inv.sent, Inv.PerSecond(), GroupSize())
+        local sn = WA.Sniper or {}
+        invStat.fs:SetFormattedText("queue: %d | sent: %d | actual: %.1f/sec | group: %d | SNIPER %s: hit %d, whispered %d, invited %d",
+            #Inv.queue, Inv.sent, Inv.PerSecond(), GroupSize(),
+            (WA.db.sniper and WA.db.sniper.enabled) and "ON" or "OFF",
+            sn.hits or 0, sn.whispers or 0, sn.invites or 0)
         if WA.SimUi and WA.SimUi.Refresh and WA.SimUi.page and WA.SimUi.page:IsShown() then
             WA.SimUi.Refresh()
         end
@@ -2323,8 +2484,8 @@ do
         end, 84, 24, false, "Auto Click (simulated)", "ON: clicks accept invite / confirm summon instantly (faster invite, no declined invites). OFF: manual clicking has a ~9s invite wait and 25% declines.")
         U.snipe = Button(U.card, "SNIPE:ON", function()
             WA.db.sim.snipe = not WA.db.sim.snipe
-            if WA.Sim.Event then WA.Sim.Event("Sniping " .. (WA.db.sim.snipe and "ON" or "OFF")) end
-        end, 78, 24, false, "Snipe mode (simulated)", "ON: actively snipes / holds the #1 Wuber slot (auto-bump + priority + targeting paper-tiger rivals). While #1, arriving riders book you first: ~90% capture whenever a lock is free. Periodic snipes are counted in SNIPES; a failed snipe drops capture to ~45% for 25s.")
+            if WA.Sim.Event then WA.Sim.Event("Aggressive sniping " .. (WA.db.sim.snipe and "ON" or "OFF")) end
+        end, 78, 24, false, "Aggressive snipe mode (simulated)", "ON: ULTRA-AGGRESSIVE sniping. Instantly claims every summon request at the spot and intercepts overflow riders from public chat / other spots (adds a huge sniper demand stream), captures ~100% of arrivals whenever a lock is free, and never loses a snipe. Only your crew's cast speed and clickers limit the count. SNIPES counts riders sniped.")
         U.locks = Button(U.card, "CREW 1L+2C", function()
             local cfg = WA.db.sim
             local presets = {
@@ -2450,9 +2611,9 @@ do
         local shown = tostring(place)
         if #shown > 22 then shown = shown:sub(1, 21) .. "." end
         U.spot:SetText("SPOT: " .. shown)
-        U.info.fs:SetFormattedText("Demand %.1f/h  |  Fare %s  |  Rivals %d  |  Wait %d  |  Best hr %s  |  EST %s/h",
-            data.demand or 0, WA.Sim.FmtCoin(data.fare or 0), data.rivals or 0, data.waiting or 0,
-            data.bestHour and string.format("%02d:00", data.bestHour) or "-", WA.Sim.FmtCoin(proj.goldH or 0))
+        U.info.fs:SetFormattedText("Demand %.1f/h%s  |  Fare %s  |  Rivals %d  |  EST %s/h",
+            data.demand or 0, cfg.snipe and " (SNIPER)" or "", WA.Sim.FmtCoin(data.fare or 0), data.rivals or 0,
+            WA.Sim.FmtCoin(proj.goldH or 0))
 
         U.autoSummon:SetText("SUMMON:" .. (cfg.autoSummon and "ON" or "OFF"))
         U.autoSummon:SetActive(cfg.autoSummon and true or false)
@@ -2697,6 +2858,7 @@ do
         { "/wt simrun     - start/pause the simulator (auto-summon / auto-click / sniping)" },
         { "/wt sim1h      - fast-forward 1 simulated hour at the chosen spot" },
         { "/wt snipe - weak #1 spots + paper-tiger crews (crew of 3 but clickers offline / raid full)" },
+        { "/wt sniper [on|off] - aggressive public-chat sniper: insta-whisper + invite summon requests" },
         { "/wt customers  - live summon customers (status) + paid history" },
         { "/wt spots      - best place + best gold/hour recommendations" },
         { " " },
@@ -5920,10 +6082,14 @@ do
         -- live population sanity: every active rival at a place implies real order flow,
         -- even when Wuber's ask counter or our tracked history is still thin
         if rivals > 0 then
-            local implied = rivals * 15
+            local implied = rivals * 20
             if implied > demand then demand = implied end
         end
-
+        -- ultra-aggressive sniper: public-chat interception + Wuber overflow riders from
+        -- rivals/other spots adds a large extra demand stream on top of the spot's own flow
+        if WA.db and WA.db.sim and WA.db.sim.snipe then
+            demand = demand + Max(60, rivals * 25)
+        end
         local waiting = liveRow and (tonumber(liveRow.waiting) or 0) or (cplace and tonumber(cplace.waiting) or 0)
         local bestHour
         if Spots and type(Spots.rows) == "table" then
@@ -5957,8 +6123,8 @@ do
         local share
         if rivals <= 0 then share = 1
         elseif cfg.snipe then
-            -- sniping holds the #1 Wuber slot: riders book us first whenever a lock is free
-            share = math.min(0.95, 0.90 + 0.03 * (clickers - 2) + 0.02 * (locks - 1))
+            -- aggressive sniper: instant claim on every rider while a lock is free (~100% capture)
+            share = 1
         else
             local weight = locks * 0.9 * (cfg.autoClick and 1.0 or 0.75)
             share = weight / (rivals + weight)
@@ -6113,26 +6279,6 @@ do
             end
         end
 
-        -- sniping simulation: actively holds the #1 Wuber slot (auto-bump + priority)
-        if cfg.snipe and (tonumber(data.rivals) or 0) > 0 then
-            S.snipeTimer = (S.snipeTimer or 0) - dt
-            if S.snipeTimer <= 0 then
-                local chance = math.min(0.95, 0.72 + (clickers >= 2 and 0.12 or 0) + ((data.waiting or 0) > 0 and 0.06 or 0) + 0.04 * (locks - 1))
-                if math.random() < chance then
-                    S.snipes = (S.snipes or 0) + 1
-                    S.snipeDownUntil = nil
-                    WA.Sim.Event("SNIPE #1 secured: riders book us first (#" .. S.snipes .. ")")
-                else
-                    S.snipeDownUntil = S.elapsed + 25
-                    WA.Sim.Event("Snipe failed: rival held rank 25s")
-                end
-                S.snipeTimer = 28 + math.random() * 22
-            end
-        else
-            S.snipeTimer = 12
-            S.snipeDownUntil = nil
-        end
-
         -- customer orders arrive from the spot's demand/hour
         S.orderAcc = (S.orderAcc or 0) + (tonumber(data.demand) or 0) / 3600 * dt
         while S.orderAcc >= 1 do
@@ -6148,8 +6294,8 @@ do
                 if rivals <= 0 then
                     pOurs = 1
                 elseif cfg.snipe then
-                    -- holding #1 slot: most arriving riders book us while we have a free lock
-                    pOurs = (S.snipeDownUntil and S.elapsed < S.snipeDownUntil) and 0.45 or math.min(0.95, 0.90 + 0.03 * (clickers - 2) + 0.02 * (locks - 1))
+                    -- aggressive sniper: instant grab, ~100% capture while a lock is free
+                    pOurs = 1
                 else
                     local weight = locks * 0.9 * (cfg.autoClick and 1.0 or 0.75)
                     pOurs = weight / (rivals + weight)
@@ -6161,6 +6307,10 @@ do
                     L.fare = data.fare or 0
                     local clickRate = tonumber(cfg.clickRate) or 10
                     L.dur = cfg.autoClick and math.max(1.0, 5.5 - clickRate * 0.3) or 9
+                    if cfg.snipe then
+                        S.snipes = (S.snipes or 0) + 1
+                        WA.Sim.Event("SNIPE: rider grabbed instantly (#" .. S.snipes .. ")")
+                    end
                 end
             end
         end
@@ -6437,8 +6587,18 @@ SlashCmdList["WUBERTABLET"] = function(msg)
     if cmd == "places"  then Live.PrintPlaces() return end
     if cmd == "drivers" then Live.PrintDrivers() return end
     if cmd == "trades" or cmd == "sales" then Live.PrintTrades(arg) return end
-    if cmd == "snipe" then Live.PrintSnipe() return end
-    WA.Print("commands: on off scan probe detect go now invite live crew riders verified customers spots best places drivers trades snipe sim [spot] simrun sim1h record play reset")
+    if cmd == "snipe" then Live.PrintSnipe(); WA.Print("aggressive sniper: " .. (WA.db.sniper.enabled and "ON" or "OFF") .. " | hit " .. tostring(WA.Sniper.hits or 0) .. ", whispered " .. tostring(WA.Sniper.whispers or 0) .. ", invited " .. tostring(WA.Sniper.invites or 0)) return end
+    if cmd == "sniper" then
+        local a = strlower(tostring(arg or ""))
+        if a == "on" then WA.db.sniper.enabled = true; WA.Print("AGGRESSIVE SNIPER ON")
+        elseif a == "off" then WA.db.sniper.enabled = false; WA.Print("AGGRESSIVE SNIPER OFF")
+        else WA.db.sniper.enabled = not WA.db.sniper.enabled; WA.Print("AGGRESSIVE SNIPER " .. (WA.db.sniper.enabled and "ON" or "OFF")) end
+        WA.Print(string.format("sniper: %s | hit %d, whispered %d, invited %d, last %s",
+            WA.db.sniper.enabled and "ON" or "OFF", WA.Sniper.hits or 0, WA.Sniper.whispers or 0,
+            WA.Sniper.invites or 0, tostring(WA.Sniper.last ~= "" and WA.Sniper.last or "-")))
+        return
+    end
+    WA.Print("commands: on off scan probe detect go now invite live crew riders verified customers spots best places drivers trades snipe sniper [on|off] sim [spot] simrun sim1h record play reset")
 end
 
 ---------------------------------------------------------------- init
