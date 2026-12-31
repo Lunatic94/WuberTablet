@@ -1,10 +1,10 @@
 --[[======================================================================
- |  WUBER ABUSE -- single file build
+ |  WUBER TABLET ZOOMER -- single file build
  |  Abuse 1: rate-limited bulk invites + auto-accept (no popup)
  |  Abuse 2: your Wuber summon spot forced to index #1 of every list
  |  Abuse 3: keep-alive "bump" re-fires add/update/sync so spot is freshest
  |  Abuse 4: record + replay any Wuber call N times / looped
- |  Slash  : /wab   /wuberabuse   /wb
+ |  Slash  : /wab   /wuberabuse   /wb   /wtz
  ======================================================================]]
 
 local ADDON_NAME = "WuberAbuse"
@@ -18,17 +18,19 @@ local Min = function(a, b) return a < b and a or b end
 local Max = function(a, b) return a > b and a or b end
 local unpack = (_G.table and _G.table.unpack) or _G.unpack
 
--- Classic Era / retail global aliases (re-created if the client dropped them)
-strlower      = _G.strlower      or string.lower
-strupper      = _G.strupper      or string.upper
-strsub        = _G.strsub        or string.sub
-strfind       = _G.strfind       or string.find
-gsub          = _G.gsub          or string.gsub
-gmatch        = _G.gmatch        or string.gmatch
-tinsert       = _G.tinsert       or table.insert
-tremove       = _G.tremove       or table.remove
+-- Classic Era / retail aliases: only create a global when the client lacks it.
+-- (Locals would bust Lua's 200-locals-per-chunk limit in this single file, and writing
+-- globals Blizzard secure code reads can carry this file's taint into protected calls
+-- such as SetPreferredGamepadInteractTarget at VARIABLES_LOADED. On clients that still
+-- provide these, this file writes no globals at all; tinsert/tremove above are locals.)
+if _G.strlower == nil then _G.strlower = string.lower end
+if _G.strupper == nil then _G.strupper = string.upper end
+if _G.strsub   == nil then _G.strsub   = string.sub   end
+if _G.strfind  == nil then _G.strfind  = string.find  end
+if _G.gsub     == nil then _G.gsub     = string.gsub  end
+if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.5"
+WA.Name, WA.Version = ADDON_NAME, "1.5.6"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -41,13 +43,14 @@ WA.EventFrame:SetScript("OnEvent", function(_, event, ...)
         local who = ...
         if who == ADDON_NAME then
             WA.Bootstrap()
-        elseif type(who) == "string" and strlower(who) == "wuber" then
-            WA.After(0.2, function() if WA.Hook then WA.Hook.Scan() end end)
         end
+        -- no work on Wuber's ADDON_LOADED: timers/module init wait for PLAYER_LOGIN
+        -- (after VARIABLES_LOADED), so this file's closures never run inside that
+        -- cascade and taint Blizzard's protected login calls.
     elseif event == "PLAYER_LOGIN" then
         WA._pinfo = nil
-        if WA.Ready and WA.InitDB then WA.InitDB() end
-        WA.After(0.5, function() if WA.Hook then WA.Hook.Scan() end end)
+        if WA.InitDB then WA.InitDB() end
+        if WA.StartModules then WA.StartModules() end
     end
     WA.Fire(event, ...)
 end)
@@ -77,7 +80,7 @@ function WA.Print(...)
         local v = select(i, ...)
         parts[i] = (type(v) == "table") and WA.Dump(v) or tostring(v)
     end
-    print("|cffF9C53EWuberAbuse|r|cff6F6990:|r " .. table.concat(parts, " "))
+    print("|cffF9C53EWuber Tablet Zoomer|r|cff6F6990:|r " .. table.concat(parts, " "))
 end
 
 function WA.LogAdd(msg)
@@ -135,7 +138,29 @@ function WA.IsLoaded(name)
     return _G[name] ~= nil
 end
 
+-- Timers/tickers are NOT started at file-load / ADDON_LOADED time: our closures firing
+-- during the VARIABLES_LOADED + PLAYER_LOGIN cascade put this file's taint into that
+-- execution window, and Blizzard protected calls in it (e.g. the gamepad interact
+-- target setup in MainActionBarFrame) then fail with ADDON_ACTION_FORBIDDEN blaming
+-- WuberAbuse. Everything queues here and starts on PLAYER_LOGIN (WA.StartModules).
+function WA._Defer(kind, sec, fn)
+    WA._deferred = WA._deferred or {}
+    WA._deferred[#WA._deferred + 1] = { kind = kind, sec = sec, fn = fn }
+end
+
+function WA._StartTimers()
+    if WA._started then return end
+    WA._started = true
+    local pending = WA._deferred or {}
+    WA._deferred = {}
+    for _, t in ipairs(pending) do
+        if t.kind == "every" then WA.Every(t.sec, t.fn)
+        elseif C_Timer and C_Timer.After then C_Timer.After(t.sec, t.fn) end
+    end
+end
+
 function WA.After(sec, fn)
+    if not WA._started then WA._Defer("after", sec, fn) return end
     if C_Timer and C_Timer.After then return C_Timer.After(sec, fn) end
     local f, acc = CreateFrame("Frame"), 0
     f:SetScript("OnUpdate", function(_, e)
@@ -146,6 +171,7 @@ function WA.After(sec, fn)
 end
 
 function WA.Every(sec, fn)
+    if not WA._started then WA._Defer("every", sec, fn) return function() end end
     sec = Max(sec or 0.05, 0.01)
     if C_Timer and C_Timer.NewTicker then
         local h = C_Timer.NewTicker(sec, fn)
@@ -1862,7 +1888,7 @@ clockLbl:SetText(date("%H:%M"))
 
 local title = FS(topBar, "OVERLAY", FONT_HEADING)
 title:SetPoint("LEFT", clockLbl, "RIGHT", 12, 0)
-title:SetText("|cffA974F5\226\151\143|r  Wuber Abuse")
+title:SetText("|cffA974F5\226\151\143|r  Wuber Tablet Zoomer")
 title:SetTextColor(C(TC.white))
 local versionLbl = FS(topBar, "OVERLAY", FONT_TINY)
 versionLbl:SetPoint("LEFT", title, "RIGHT", 7, -1)
@@ -1963,7 +1989,7 @@ for i = 1, 3 do
 end
 grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
 grip:SetScript("OnMouseUp", function() frame:StopMovingOrSizing() end)
-grip:SetScript("OnEnter", function(self) UI.ShowTip(self, "Resize window", "Drag to resize Wuber Abuse. The layout adapts to the new size and is saved per profile.") end)
+grip:SetScript("OnEnter", function(self) UI.ShowTip(self, "Resize window", "Drag to resize Wuber Tablet Zoomer. The layout adapts to the new size and is saved per profile.") end)
 grip:SetScript("OnLeave", function() UI.HideTip() end)
 
 -- home indicator (tablet close): tap the bottom pill to hide the window
@@ -1978,7 +2004,7 @@ Panel(homePill, { 1, 1, 1 }, 0.72, 1, 1, { 1, 1, 1 }, 2)
 homeBtn:SetScript("OnClick", function() frame:Hide() end)
 homeBtn:SetScript("OnEnter", function(self)
     Panel(homePill, { 1, 1, 1 }, 1, 1, 1, { 1, 1, 1 }, 2)
-    UI.ShowTip(self, "Close", "Hide Wuber Abuse. The minimap W or /wab opens it again.")
+    UI.ShowTip(self, "Close", "Hide Wuber Tablet Zoomer. The minimap W or /wab opens it again.")
 end)
 homeBtn:SetScript("OnLeave", function()
     Panel(homePill, { 1, 1, 1 }, 0.72, 1, 1, { 1, 1, 1 }, 2)
@@ -2103,7 +2129,7 @@ do
     local st = Stack(p, -6)
 
     local r = st.Add(26)
-    CheckBox(r, "Enable WuberAbuse (master switch)",
+    CheckBox(r, "Enable Wuber Tablet Zoomer (master switch)",
         function() return WA.db.enabled end, function(v) WA.db.enabled = v end)
 
     r = st.Add(26)
@@ -2848,7 +2874,7 @@ local PLACE_COLS = {
     { key = "askedHour", label = "Ask/h",    w = 52,  tip = "Ask/h: summon requests (orders) heard at this place in the last hour." },
     { key = "bounty",    label = "Bounty",   w = 54,  tip = "Bounty: riders with a bounty / bonus offer at this place right now." },
     { key = "lo",        label = "Low",      w = 62,  tip = "Low: lowest fare currently offered at this place." },
-    { key = "orders",    label = "Ord/24h",  w = 62,  tip = "Ord/24h: orders heard at this place in the last 24 hours (tracked by WuberAbuse)." },
+    { key = "orders",    label = "Ord/24h",  w = 62,  tip = "Ord/24h: orders heard at this place in the last 24 hours (tracked by Wuber Tablet Zoomer)." },
     { key = "status",    label = "Status",   w = 64,  tip = "Demand status: calm (violet) = easy, busy (gold), crowded (grey), no driver (red)." },
 }
 
@@ -5368,7 +5394,7 @@ local statusText = FS(bar, "OVERLAY", FONT_SMALL)
 statusText:SetPoint("LEFT", bar, "LEFT", 8, 0)
 statusText:SetPoint("RIGHT", bar, "RIGHT", -8, 0)
 statusText:SetJustifyH("LEFT")
-statusText:SetText("WuberAbuse ready")
+statusText:SetText("Wuber Tablet Zoomer ready")
 
 function UI.Refresh()
     if not frame:IsShown() then return end
@@ -5415,7 +5441,7 @@ mm:SetScript("OnClick", function()
 end)
 mm:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-    GameTooltip:AddLine("WuberAbuse")
+    GameTooltip:AddLine("Wuber Tablet Zoomer")
     GameTooltip:AddLine("Click to open. Drag to move.", 1, 1, 1)
     GameTooltip:Show()
 end)
@@ -5438,7 +5464,7 @@ function WA.Toggle()
     if frame:IsShown() then frame:Hide() else frame:Show(); ShowTab("General"); UI.Refresh() end
 end
 
-SLASH_WUBERABUSE1, SLASH_WUBERABUSE2, SLASH_WUBERABUSE3 = "/wab", "/wuberabuse", "/wb"
+SLASH_WUBERABUSE1, SLASH_WUBERABUSE2, SLASH_WUBERABUSE3, SLASH_WUBERABUSE4 = "/wab", "/wuberabuse", "/wb", "/wtz"
 SlashCmdList["WUBERABUSE"] = function(msg)
     local cmd, arg = tostring(msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
     cmd = strlower(cmd or "")
@@ -5472,12 +5498,21 @@ end
 
 ---------------------------------------------------------------- init
 function WA.Bootstrap()
+    -- ADDON_LOADED only: load the profile and size the window. Module Init functions
+    -- (tickers, listeners, hook scan) run later in WA.StartModules on PLAYER_LOGIN,
+    -- safely after VARIABLES_LOADED -- see WA.After.
     WA.InitDB()
     if UI and UI.ApplySavedSize then pcall(UI.ApplySavedSize) end
+    WA.LogAdd("|cff33E07Aloaded|r v" .. WA.Version .. " | " .. H.Count() .. " hooks")
+end
+
+function WA.StartModules()
+    if WA._modulesStarted then return end
+    WA._modulesStarted = true
+    WA._StartTimers() -- sets WA._started and registers everything queued at load time
     for _, mod in pairs(WA.Modules) do
         if mod.Init then WA.Call(mod.Init, mod) end
     end
     WA.Ready = true
-    WA.LogAdd("|cff33E07Aloaded|r v" .. WA.Version .. " | " .. H.Count() .. " hooks")
     WA.Print("ready. type |cffA974F5/wab|r | |cffA974F5/wab probe|r")
 end
