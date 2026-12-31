@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.7.0"
+WA.Name, WA.Version = ADDON_NAME, "1.7.1"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -276,7 +276,7 @@ local DEFAULTS = {
     },
 
     play = { delay = 0.05, count = 5, loop = false },
-    sim  = { place = "", locks = 3, summonTime = 10, clickRate = 10, speed = 4,
+    sim  = { place = "", locks = 3, summonTime = 10, clickRate = 10, speed = 30,
              autoSummon = true, autoClick = true, snipe = true, running = false },
     ui   = { minimap = true, w = 1040, h = 720 },
 }
@@ -325,6 +325,11 @@ function WA.InitDB()
     if (tonumber(WuberTabletDB.schema) or 1) < 5 then
         WA.db.hook.enabled = false
         WuberTabletDB.schema = 5
+    end
+    -- schema 6: simulator default speed 30x (v1.7.1) so START SIM visibly runs right away
+    if (tonumber(WuberTabletDB.schema) or 1) < 6 then
+        if WA.db.sim then WA.db.sim.speed = 30 end
+        WuberTabletDB.schema = 6
     end
     WA._profileKey = key
     BuildSkipSet()
@@ -2311,11 +2316,11 @@ do
             WA.db.sim.locks = (floor(tonumber(WA.db.sim.locks) or 3) % 3) + 1
             if WA.Sim.Event then WA.Sim.Event("Crew size: " .. WA.db.sim.locks .. " Warlock(s)") end
         end, 76, 24, false, "Warlocks / locks", "Number of summoners in your crew (1-3). Each lock handles one customer at a time. Click to cycle 1 -> 2 -> 3.")
-        U.speed = Button(U.card, "x4", function()
-            local cur = tonumber(WA.db.sim.speed) or 4
-            local nxt = cur == 1 and 4 or cur == 4 and 16 or cur == 16 and 60 or 1
+        U.speed = Button(U.card, "x30", function()
+            local cur = tonumber(WA.db.sim.speed) or 30
+            local nxt = cur == 1 and 10 or cur == 10 and 30 or cur == 30 and 120 or 1
             WA.db.sim.speed = nxt
-        end, 46, 24, false, "Simulation speed", "Simulation clock speed: x1 (real time), x4, x16, x60. Click to cycle.")
+        end, 46, 24, false, "Simulation speed", "Simulation clock speed: x1 (real time), x10, x30, x120. Click to cycle.")
 
         for i = 1, 3 do
             local box = CreateFrame("Frame", nil, U.card, "BackdropTemplate")
@@ -2565,7 +2570,8 @@ do
     local st = Stack(p, -6)
 
     local r = st.Add(30)
-    local bRec = Button(r, "Start recording", function()
+    local bRec
+    bRec = Button(r, "Start recording", function()
         H.recording = not H.recording
         bRec:SetText(H.recording and "Stop recording" or "Start recording")
     end, 150); bRec:SetPoint("LEFT")
@@ -2574,7 +2580,8 @@ do
     local bPx = Button(r, "Play xN", function()
         H.Playback(WA.db.play.count, WA.db.play.delay, WA.db.play.loop)
     end, 80); bPx:SetPoint("LEFT", bP1, "RIGHT", 6, 0)
-    local bLoop = Button(r, "Loop: OFF", function()
+    local bLoop
+    bLoop = Button(r, "Loop: OFF", function()
         WA.db.play.loop = not WA.db.play.loop
         bLoop:SetText("Loop: " .. (WA.db.play.loop and "ON" or "OFF"))
     end, 95); bLoop:SetPoint("LEFT", bPx, "RIGHT", 6, 0)
@@ -5871,7 +5878,7 @@ do
             local o = tonumber(cplace.orders) or 0
             if o > demand then demand = o end
         end
-        if demand <= 0 then demand = 8 end
+        if demand <= 0 then demand = 30 end
 
         local fare = 0
         if liveRow then fare = tonumber(liveRow.mid) or tonumber(liveRow.lo) or 0 end
@@ -6007,9 +6014,13 @@ do
     function WA.Sim.ToggleRun()
         WA.Sim.RefreshPlace()
         local cfg = WA.db.sim
+        local S = WA.Sim
         cfg.running = not cfg.running
         if cfg.running then
-            WA.Sim.Event("Sim started at " .. tostring(WA.Sim.place))
+            -- starter burst: a couple of waiting customers arrive immediately so
+            -- START SIM visibly begins within the first refresh, even on quiet spots
+            S.orderAcc = (S.orderAcc or 0) + math.max(1, math.min(3, floor(tonumber(cfg.locks) or 3)))
+            WA.Sim.Event("Sim started at " .. tostring(S.place))
         else
             WA.Sim.Event("Sim paused")
         end
@@ -6111,12 +6122,12 @@ do
 
         -- rolling sim gold/hour chart sample every 30 simulated seconds
         if not S.sampleAt then S.sampleAt, S.sampleGold = 0, 0 end
-        while S.elapsed - S.sampleAt >= 30 do
+        while S.elapsed - S.sampleAt >= 15 do
             local made = (S.gold or 0) - (S.sampleGold or 0)
-            local rate = made * (3600 / 30)
+            local rate = made * (3600 / 15)
             S.smoothRate = S.smoothRate and (S.smoothRate * 0.55 + rate * 0.45) or rate
             S.sampleGold = S.gold or 0
-            S.sampleAt = S.sampleAt + 30
+            S.sampleAt = S.sampleAt + 15
             S.history = S.history or {}
             S.history[#S.history + 1] = {
                 v = S.smoothRate,
