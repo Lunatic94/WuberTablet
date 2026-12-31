@@ -1,13 +1,13 @@
 --[[======================================================================
- |  WUBER TABLET ZOOMER -- single file build
- |  Abuse 1: rate-limited bulk invites + auto-accept (no popup)
- |  Abuse 2: your Wuber summon spot forced to index #1 of every list
- |  Abuse 3: keep-alive "bump" re-fires add/update/sync so spot is freshest
- |  Abuse 4: record + replay any Wuber call N times / looped
- |  Slash  : /wab   /wuberabuse   /wb   /wtz
+ |  WUBER TABLET -- single file build
+ |  Feature 1: rate-limited bulk invites + auto-accept (no popup)
+ |  Feature 2: your Wuber summon spot forced to index #1 of every list
+ |  Feature 3: keep-alive "bump" re-fires add/update/sync so spot is freshest
+ |  Feature 4: record + replay any Wuber call N times / looped
+ |  Slash  : /wt   /wtablet   /wtz
  ======================================================================]]
 
-local ADDON_NAME = "WuberAbuse"
+local ADDON_NAME = "WuberTablet"
 _G[ADDON_NAME]   = _G[ADDON_NAME] or {}
 local WA         = _G[ADDON_NAME]
 
@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.7"
+WA.Name, WA.Version = ADDON_NAME, "1.5.8"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -80,7 +80,7 @@ function WA.Print(...)
         local v = select(i, ...)
         parts[i] = (type(v) == "table") and WA.Dump(v) or tostring(v)
     end
-    print("|cffF9C53EWuber Tablet Zoomer|r|cff6F6990:|r " .. table.concat(parts, " "))
+    print("|cffF9C53EWuber Tablet|r|cff6F6990:|r " .. table.concat(parts, " "))
 end
 
 function WA.LogAdd(msg)
@@ -142,7 +142,7 @@ end
 -- during the VARIABLES_LOADED + PLAYER_LOGIN cascade put this file's taint into that
 -- execution window, and Blizzard protected calls in it (e.g. the gamepad interact
 -- target setup in MainActionBarFrame) then fail with ADDON_ACTION_FORBIDDEN blaming
--- WuberAbuse. Everything queues here and starts on PLAYER_LOGIN (WA.StartModules).
+-- WuberTablet. Everything queues here and starts on PLAYER_LOGIN (WA.StartModules).
 function WA._Defer(kind, sec, fn)
     WA._deferred = WA._deferred or {}
     WA._deferred[#WA._deferred + 1] = { kind = kind, sec = sec, fn = fn }
@@ -292,37 +292,37 @@ end
 WA.db = WA.Merge({}, WA.Copy(DEFAULTS))
 
 function WA.InitDB()
-    WuberAbuseDB     = WuberAbuseDB     or {}
-    WuberAbuseCharDB = WuberAbuseCharDB or {}
-    WuberAbuseDB.profiles = WuberAbuseDB.profiles or {}
+    WuberTabletDB     = WuberTabletDB     or {}
+    WuberTabletCharDB = WuberTabletCharDB or {}
+    WuberTabletDB.profiles = WuberTabletDB.profiles or {}
 
     local key  = WA.ProfileKey()
-    local prof = WuberAbuseDB.profiles[key]
+    local prof = WuberTabletDB.profiles[key]
     if not prof then
-        prof = WuberAbuseDB.profiles.unknown
+        prof = WuberTabletDB.profiles.unknown
         if not prof then prof = WA.Copy(DEFAULTS) end
-        WuberAbuseDB.profiles[key] = prof
+        WuberTabletDB.profiles[key] = prof
     end
 
-    WA.accountDB = WuberAbuseDB
-    WA.charDB    = WuberAbuseCharDB
+    WA.accountDB = WuberTabletDB
+    WA.charDB    = WuberTabletCharDB
     WA.db        = WA.Merge(prof, WA.Copy(DEFAULTS))
     -- schema 2: function hooks default OFF (wrapping Wuber functions taints its secure buttons)
-    if (tonumber(WuberAbuseDB.schema) or 1) < 2 then
+    if (tonumber(WuberTabletDB.schema) or 1) < 2 then
         WA.db.hook.enabled = false
     end
-    if (tonumber(WuberAbuseDB.schema) or 1) < 3 then
-        WuberAbuseDB.schema = 3
+    if (tonumber(WuberTabletDB.schema) or 1) < 3 then
+        WuberTabletDB.schema = 3
     end
-    if (tonumber(WuberAbuseDB.schema) or 1) < 4 then
-        WuberAbuseDB.schema = 4
+    if (tonumber(WuberTabletDB.schema) or 1) < 4 then
+        WuberTabletDB.schema = 4
     end
     -- schema 5: force function hooks OFF once for everyone. Wrapped Wuber functions
     -- taint Wuber's own channel/secure code: chat channel joins stop working and the
     -- client throws taint errors (TextStatusBar secret compare, wrap frame, ...).
-    if (tonumber(WuberAbuseDB.schema) or 1) < 5 then
+    if (tonumber(WuberTabletDB.schema) or 1) < 5 then
         WA.db.hook.enabled = false
-        WuberAbuseDB.schema = 5
+        WuberTabletDB.schema = 5
     end
     WA._profileKey = key
     BuildSkipSet()
@@ -330,7 +330,7 @@ function WA.InitDB()
 end
 
 function WA.ResetProfile()
-    WuberAbuseDB.profiles[WA.ProfileKey()] = nil
+    WuberTabletDB.profiles[WA.ProfileKey()] = nil
     WA._pinfo = nil
     WA.InitDB()
     if WA.UI and WA.UI.ApplySavedSize then pcall(WA.UI.ApplySavedSize) end
@@ -354,7 +354,7 @@ WA.Hook = H
 local function SkipName(s)
     s = tostring(s)
     if WA._skip and WA._skip[s] then return true end
-    return strlower(s):find("wuberabuse", 1, true) ~= nil
+    return strlower(s):find("wubertablet", 1, true) ~= nil
 end
 
 local function IsPrefix(name)
@@ -538,7 +538,7 @@ function H.Replay(label, times, delay)
 end
 
 function H.Playback(count, delay, loop)
-    if #H.seq == 0 then WA.Print("nothing recorded yet -- /wab record") return end
+    if #H.seq == 0 then WA.Print("nothing recorded yet -- /wt record") return end
     local seq, i = WA.Copy(H.seq), 0
     local function step()
         if count and i >= count then
@@ -867,7 +867,7 @@ end
 
 function Spot.Now()
     local b, s = Spot.BumpNow(), Spot.SelectNow()
-    WA.Print(string.format("ABUSE NOW: bumped %d | selected %d | forced #1 on %d lists",
+    WA.Print(string.format("GO NOW: bumped %d | selected %d | forced #1 on %d lists",
         b, s, Spot.forced))
 end
 
@@ -887,7 +887,7 @@ function Spot.Detect()
     end
     for _, ns in ipairs(H.NamespaceList()) do walk(_G[ns], ns, 0) end
     WA.Print(hits > 0 and ("found " .. hits .. " references to you in Wuber")
-        or "nothing yet -- open your summon spot in Wuber, then /wab detect")
+        or "nothing yet -- open your summon spot in Wuber, then /wt detect")
 end
 
 WA.Register({
@@ -1815,7 +1815,7 @@ end
 local initW, initH = WIN_DEF_W, WIN_DEF_H
 if WA.db and WA.db.ui then initW, initH = ClampSize(WA.db.ui.w, WA.db.ui.h) end
 
-local frame = CreateFrame("Frame", "WuberAbuseWindow", UIParent, "BackdropTemplate")
+local frame = CreateFrame("Frame", "WuberTabletWindow", UIParent, "BackdropTemplate")
 frame:SetSize(initW, initH)
 frame:SetPoint("CENTER")
 frame:SetFrameStrata("MEDIUM")
@@ -1861,7 +1861,7 @@ if HAS_WUBER_ART then
     if rim then PainNine(rim, { 1, 1, 1 }, 0.18) end
 end
 frame:Hide()
-if _G.UISpecialFrames then tinsert(UISpecialFrames, "WuberAbuseWindow") end
+if _G.UISpecialFrames then tinsert(UISpecialFrames, "WuberTabletWindow") end
 
 -- safe frame level helper (some older clients/mocks don't expose GetFrameLevel)
 local frameLv = 0
@@ -1888,7 +1888,7 @@ clockLbl:SetText(date("%H:%M"))
 
 local title = FS(topBar, "OVERLAY", FONT_HEADING)
 title:SetPoint("LEFT", clockLbl, "RIGHT", 12, 0)
-title:SetText("|cffA974F5\226\151\143|r  Wuber Tablet Zoomer")
+title:SetText("|cffA974F5\226\151\143|r  Wuber Tablet")
 title:SetTextColor(C(TC.white))
 local versionLbl = FS(topBar, "OVERLAY", FONT_TINY)
 versionLbl:SetPoint("LEFT", title, "RIGHT", 7, -1)
@@ -1989,7 +1989,7 @@ for i = 1, 3 do
 end
 grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
 grip:SetScript("OnMouseUp", function() frame:StopMovingOrSizing() end)
-grip:SetScript("OnEnter", function(self) UI.ShowTip(self, "Resize window", "Drag to resize Wuber Tablet Zoomer. The layout adapts to the new size and is saved per profile.") end)
+grip:SetScript("OnEnter", function(self) UI.ShowTip(self, "Resize window", "Drag to resize Wuber Tablet. The layout adapts to the new size and is saved per profile.") end)
 grip:SetScript("OnLeave", function() UI.HideTip() end)
 
 -- home indicator (tablet close): tap the bottom pill to hide the window
@@ -2004,7 +2004,7 @@ Panel(homePill, { 1, 1, 1 }, 0.72, 1, 1, { 1, 1, 1 }, 2)
 homeBtn:SetScript("OnClick", function() frame:Hide() end)
 homeBtn:SetScript("OnEnter", function(self)
     Panel(homePill, { 1, 1, 1 }, 1, 1, 1, { 1, 1, 1 }, 2)
-    UI.ShowTip(self, "Close", "Hide Wuber Tablet Zoomer. The minimap W or /wab opens it again.")
+    UI.ShowTip(self, "Close", "Hide Wuber Tablet. The minimap W or /wt opens it again.")
 end)
 homeBtn:SetScript("OnLeave", function()
     Panel(homePill, { 1, 1, 1 }, 0.72, 1, 1, { 1, 1, 1 }, 2)
@@ -2129,7 +2129,7 @@ do
     local st = Stack(p, -6)
 
     local r = st.Add(26)
-    CheckBox(r, "Enable Wuber Tablet Zoomer (master switch)",
+    CheckBox(r, "Enable Wuber Tablet (master switch)",
         function() return WA.db.enabled end, function(v) WA.db.enabled = v end)
 
     r = st.Add(26)
@@ -2226,7 +2226,7 @@ do
     local bQ = Button(r, "Rescan names", function() Inv.Rescan(true) end, 130); bQ:SetPoint("LEFT")
     local bC = Button(r, "Clear queue", function() Inv.queue, Inv.seen = {}, {} end, 110)
     bC:SetPoint("LEFT", bQ, "RIGHT", 6, 0)
-    local bS = Button(r, "ABUSE NOW", function() Inv.Rescan(false); Inv.Flush(); Spot.Now() end, 110, 26, true, "ABUSE NOW", "Rescan names, flush the invite queue and force your spot to #1 in every Wuber list.")
+    local bS = Button(r, "GO NOW", function() Inv.Rescan(false); Inv.Flush(); Spot.Now() end, 110, 26, true, "GO NOW", "Rescan names, flush the invite queue and force your spot to #1 in every Wuber list.")
     bS:SetPoint("LEFT", bC, "RIGHT", 6, 0)
 
     r = st.Add(20)
@@ -2284,7 +2284,7 @@ do
     r = st.Add(30)
     local b1 = Button(r, "Bump spot now", function() WA.Print("bumped", Spot.BumpNow(), "calls") end, 130)
     b1:SetPoint("LEFT")
-    local b2 = Button(r, "ABUSE NOW (bump+select+#1)", function() Spot.Now() end, 200, 26, true, "ABUSE NOW", "Bump every keep-alive label, fire select/use calls and re-sort every Wuber list so your spot is #1.")
+    local b2 = Button(r, "GO NOW (bump+select+#1)", function() Spot.Now() end, 200, 26, true, "GO NOW", "Bump every keep-alive label, fire select/use calls and re-sort every Wuber list so your spot is #1.")
     b2:SetPoint("LEFT", b1, "RIGHT", 6, 0)
 
     r = st.Add(20)
@@ -2390,34 +2390,34 @@ do
     local right = Stack(p, -6, 14)
     local lines = {
         { "SLASH COMMANDS", true },
-        { "/wab            - open window" },
-        { "/wab on | off   - master switch" },
-        { "/wab scan       - re-scan Wuber (hooks stay off)" },
-        { "/wab probe      - namespaces + top hooked functions" },
-        { "/wab detect     - show where Wuber stores YOUR spot" },
-        { "/wab go         - ABUSE NOW (bump + select + force #1 + invite)" },
-        { "/wab now        - force #1 spot immediately" },
-        { "/wab invite     - pull names from all sources into the queue" },
-        { "/wab record     - start/stop recording Wuber calls" },
-        { "/wab play [n]   - playback recording n times" },
-        { "/wab reset      - reset this character profile" },
-        { "/wab live       - drivers online + places + orders/hour graph" },
-        { "/wab places     - print top places (orders, competition, demand)" },
-        { "/wab drivers    - print drivers online grouped by location" },
-        { "/wab crew       - driver gold/summons/sold/uptime table + gold chart" },
-        { "/wab riders     - per-driver summons/hour + Sold (verified summons) + best locations" },
-        { "/wab trades [n] - verified-sales leaderboard + recent verified sales" },
-        { "/wab snipe - weak #1 spots + paper-tiger crews (crew of 3 but clickers offline / raid full)" },
-        { "/wab customers  - live summon customers (status) + paid history" },
-        { "/wab spots      - best place + best gold/hour recommendations" },
+        { "/wt            - open window" },
+        { "/wt on | off   - master switch" },
+        { "/wt scan       - re-scan Wuber (hooks stay off)" },
+        { "/wt probe      - namespaces + top hooked functions" },
+        { "/wt detect     - show where Wuber stores YOUR spot" },
+        { "/wt go         - GO NOW (bump + select + force #1 + invite)" },
+        { "/wt now        - force #1 spot immediately" },
+        { "/wt invite     - pull names from all sources into the queue" },
+        { "/wt record     - start/stop recording Wuber calls" },
+        { "/wt play [n]   - playback recording n times" },
+        { "/wt reset      - reset this character profile" },
+        { "/wt live       - drivers online + places + orders/hour graph" },
+        { "/wt places     - print top places (orders, competition, demand)" },
+        { "/wt drivers    - print drivers online grouped by location" },
+        { "/wt crew       - driver gold/summons/sold/uptime table + gold chart" },
+        { "/wt riders     - per-driver summons/hour + Sold (verified summons) + best locations" },
+        { "/wt trades [n] - verified-sales leaderboard + recent verified sales" },
+        { "/wt snipe - weak #1 spots + paper-tiger crews (crew of 3 but clickers offline / raid full)" },
+        { "/wt customers  - live summon customers (status) + paid history" },
+        { "/wt spots      - best place + best gold/hour recommendations" },
         { " " },
         { "MACROS / KEYBINDS (slash commands only - do NOT use /run)", true },
-        { "/wab now        - force #1 spot right now" },
-        { "/wab invite     - rescan all sources and invite" },
-        { "/wab scan       - re-scan Wuber" },
-        { "/wab works inside macros and keybinds too." },
+        { "/wt now        - force #1 spot right now" },
+        { "/wt invite     - rescan all sources and invite" },
+        { "/wt scan       - re-scan Wuber" },
+        { "/wt works inside macros and keybinds too." },
         { " " },
-        { "HOW THE ABUSE WORKS (function hooks are OFF by default - keep them off)", true },
+        { "HOW IT WORKS (function hooks are OFF by default - keep them off)", true },
         { "1. When hooks are enabled, matching Wuber functions are wrapped." },
         { "2. Any list Wuber returns is re-sorted so YOUR entry is index 1 and its" },
         { "   priority/weight/score is forced to the max value." },
@@ -2470,7 +2470,7 @@ local function WuberW()
     return W
 end
 
--- SavedVariables: WuberAbuseDB.history = { places = { [place] = { hours = { [epochHour] = {...} } } }, seen = {...} }
+-- SavedVariables: WuberTabletDB.history = { places = { [place] = { hours = { [epochHour] = {...} } } }, seen = {...} }
 function Live.Hist()
     local acc = WA.accountDB
     if type(acc) ~= "table" then return nil end
@@ -2484,7 +2484,7 @@ function Live.Hist()
     return h
 end
 
--- SavedVariables: WuberAbuseDB.track = drivers (gold/summons/uptime/place history) + money snapshots
+-- SavedVariables: WuberTabletDB.track = drivers (gold/summons/uptime/place history) + money snapshots
 function Live.Track()
     local acc = WA.accountDB
     if type(acc) ~= "table" then return nil end
@@ -2901,7 +2901,7 @@ local PLACE_COLS = {
     { key = "askedHour", label = "Ask/h",    w = 52,  tip = "Ask/h: summon requests (orders) heard at this place in the last hour." },
     { key = "bounty",    label = "Bounty",   w = 54,  tip = "Bounty: riders with a bounty / bonus offer at this place right now." },
     { key = "lo",        label = "Low",      w = 62,  tip = "Low: lowest fare currently offered at this place." },
-    { key = "orders",    label = "Ord/24h",  w = 62,  tip = "Ord/24h: orders heard at this place in the last 24 hours (tracked by Wuber Tablet Zoomer)." },
+    { key = "orders",    label = "Ord/24h",  w = 62,  tip = "Ord/24h: orders heard at this place in the last 24 hours (tracked by Wuber Tablet)." },
     { key = "status",    label = "Status",   w = 64,  tip = "Demand status: calm (violet) = easy, busy (gold), crowded (grey), no driver (red)." },
 }
 
@@ -3379,7 +3379,7 @@ do
     -- raid stuffed with extra accounts HURTS: seats = maxGroup - groupSize - invited, so a
     -- full raid broadcasts seats 0 = busy + not FreeOnly. A full crew whose clickers are
     -- offline is worse: Wuber beacons it "busy" forever (CrewParked) or drops it entirely
-    -- (CrewStops). Those are the paper tigers /wab snipe hunts: big team, high history,
+    -- (CrewStops). Those are the paper tigers /wt snipe hunts: big team, high history,
     -- but not actually taking riders now.
     -- f: { team, seats, state, online, ahead, queue, told, rec } -> tag, score, why
     function Live.SnipeFlag(f)
@@ -3470,7 +3470,7 @@ end
 
 --=======================================================================
 --  CREW (driver gold/summons/uptime) + SPOTS (best place/hours) + MY GOLD
---  Everything persists in SavedVariables: WuberAbuseDB.track
+--  Everything persists in SavedVariables: WuberTabletDB.track
 --=======================================================================
 do
     -- ---------------------------------------------------------- sampling
@@ -3953,7 +3953,7 @@ do
         { key = "trades",   label = "Sold",     w = 44,  tip = "Sold = Wuber's verified summons count for this driver (exactly the 'N verified summons' shown in Wuber's rider tooltip). Each increase is one rider who asked through Wuber and arrived by this driver's summon - a real completed sale. No guessing from disappear/reappear; old guessed sales were cleared in v1.5.7." },
         { key = "gold",     label = "Gold",     w = 84,  tip = "Gold = estimated earnings: completed summons x fare seen when each summon completed (guild-house free rides count 0)." },
         { key = "seen",     label = "Seen",     w = 42,  tip = "Seen = how long ago this driver was last heard." },
-        { key = "snipe",    label = "Team",     w = 64,  tip = "Team = Wuber crew in group (1-3) + raid-fill flag. PAPER = crew of 3 on paper but mostly busy/paused/off-list (clickers offline: Wuber parks them busy or drops them, so they are not really taking riders). FULL = 0 free seats (group/raid stuffed). Crew size and verified rank give NO rank boost in current Wuber; a full raid lowers seats and rank. Run /wab snipe for weak-top spots." },
+        { key = "snipe",    label = "Team",     w = 64,  tip = "Team = Wuber crew in group (1-3) + raid-fill flag. PAPER = crew of 3 on paper but mostly busy/paused/off-list (clickers offline: Wuber parks them busy or drops them, so they are not really taking riders). FULL = 0 free seats (group/raid stuffed). Crew size and verified rank give NO rank boost in current Wuber; a full raid lowers seats and rank. Run /wt snipe for weak-top spots." },
     }
 
     local Crew = { sort = "gold", asc = false, sel = nil, rows = {}, lastRefresh = 0 }
@@ -5387,7 +5387,7 @@ local statusText = FS(bar, "OVERLAY", FONT_SMALL)
 statusText:SetPoint("LEFT", bar, "LEFT", 8, 0)
 statusText:SetPoint("RIGHT", bar, "RIGHT", -8, 0)
 statusText:SetJustifyH("LEFT")
-statusText:SetText("Wuber Tablet Zoomer ready")
+statusText:SetText("Wuber Tablet ready")
 
 function UI.Refresh()
     if not frame:IsShown() then return end
@@ -5409,7 +5409,7 @@ end
 WA.Every(0.3, function() UI.Refresh() end)
 
 -------------------------------------------------------------- minimap
-local mm = CreateFrame("Button", "WuberAbuseMinimap", Minimap)
+local mm = CreateFrame("Button", "WuberTabletMinimap", Minimap)
 mm:SetSize(32, 32)
 mm:SetFrameStrata("MEDIUM")
 mm:EnableMouse(true)
@@ -5434,7 +5434,7 @@ mm:SetScript("OnClick", function()
 end)
 mm:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-    GameTooltip:AddLine("Wuber Tablet Zoomer")
+    GameTooltip:AddLine("Wuber Tablet")
     GameTooltip:AddLine("Click to open. Drag to move.", 1, 1, 1)
     GameTooltip:Show()
 end)
@@ -5457,8 +5457,8 @@ function WA.Toggle()
     if frame:IsShown() then frame:Hide() else frame:Show(); ShowTab("General"); UI.Refresh() end
 end
 
-SLASH_WUBERABUSE1, SLASH_WUBERABUSE2, SLASH_WUBERABUSE3, SLASH_WUBERABUSE4 = "/wab", "/wuberabuse", "/wb", "/wtz"
-SlashCmdList["WUBERABUSE"] = function(msg)
+SLASH_WUBERTABLET1, SLASH_WUBERTABLET2, SLASH_WUBERTABLET3 = "/wt", "/wtablet", "/wtz"
+SlashCmdList["WUBERTABLET"] = function(msg)
     local cmd, arg = tostring(msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
     cmd = strlower(cmd or "")
     if cmd == "" then frame:Show(); ShowTab("General"); UI.Refresh(); return end
@@ -5507,5 +5507,5 @@ function WA.StartModules()
         if mod.Init then WA.Call(mod.Init, mod) end
     end
     WA.Ready = true
-    WA.Print("ready. type |cffA974F5/wab|r | |cffA974F5/wab probe|r")
+    WA.Print("ready. type |cffA974F5/wt|r | |cffA974F5/wt probe|r")
 end
