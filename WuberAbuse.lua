@@ -28,7 +28,7 @@ gmatch        = _G.gmatch        or string.gmatch
 tinsert       = _G.tinsert       or table.insert
 tremove       = _G.tremove       or table.remove
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.4"
+WA.Name, WA.Version = ADDON_NAME, "1.5.5"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -2381,6 +2381,7 @@ do
         { "/wab crew       - driver gold/summons/sold/uptime table + gold chart" },
         { "/wab riders     - per-driver summons/hour + Sold trades + best locations" },
         { "/wab trades [n] - sales leaderboard + recent disappear>return trades" },
+        { "/wab snipe - weak #1 spots + paper-tiger crews (crew of 3 but clickers offline / raid full)" },
         { "/wab customers  - live summon customers (status) + paid history" },
         { "/wab spots      - best place + best gold/hour recommendations" },
         { " " },
@@ -2701,6 +2702,12 @@ function Live.Build()
                     price     = price,
                     queue     = (tonumber(d.ahead) or 0) + (tonumber(d.queue) or 0),
                     seats     = tonumber(d.seats),
+                    team      = tonumber(d.team),
+                    ahead     = tonumber(d.ahead) or 0,
+                    queueN    = tonumber(d.queue) or 0,
+                    told      = d.told == true or nil,
+                    creator   = d.creator == true or nil,
+                    rankNow   = tonumber(d.rank),
                     ago       = tonumber(d.heard) and Max(0, now - d.heard) or nil,
                     wuberHour = d.wuberHour and true or nil,
                     todaySecs = dd and (tonumber(dd.secs) or 0) or 0,
@@ -3308,6 +3315,103 @@ do
             end
         end
     end
+
+    -- ---------------------------------------------------------- snipe / paper-tiger
+    -- Wuber's real sort (Net/DriverList.lua, "best"/"offer"): RowStanding (open, then busy,
+    -- then paused; first-hand before told), quiet-fare demotion, let-down demotion, then
+    -- VigStanding (guild-house free 0, WUBER HOUR 2, else 4), then price weighted by riders
+    -- ahead/waiting (+15% each, max 2 ahead / 4 queued), then a per-rider hash tiebreak.
+    -- Crew size (`team`, 1-3) and verified rank (`rank`) decide NOTHING in that sort, and a
+    -- raid stuffed with extra accounts HURTS: seats = maxGroup - groupSize - invited, so a
+    -- full raid broadcasts seats 0 = busy + not FreeOnly. A full crew whose clickers are
+    -- offline is worse: Wuber beacons it "busy" forever (CrewParked) or drops it entirely
+    -- (CrewStops). Those are the paper tigers /wab snipe hunts: big team, high history,
+    -- but not actually taking riders now.
+    -- f: { team, seats, state, online, ahead, queue, told, rec } -> tag, score, why
+    function Live.SnipeFlag(f)
+        f = type(f) == "table" and f or {}
+        local rec = type(f.rec) == "table" and f.rec or nil
+        local team = tonumber(f.team) or (rec and tonumber(rec.lastTeam)) or nil
+        local seats = tonumber(f.seats)
+        if seats == nil and rec then seats = tonumber(rec.lastSeats) end
+        local state = f.state or (rec and rec.lastState) or "?"
+        local busySecs = rec and ((tonumber(rec.busy) or 0) + (tonumber(rec.paused) or 0)) or 0
+        local openSecs = rec and (tonumber(rec.open) or 0) or 0
+        local mostlyNotOpen = (busySecs + openSecs >= 600) and (busySecs > openSecs * 2)
+        if team and team >= 3 and f.online and state == "busy" and mostlyNotOpen then
+            return "PAPER", 3, "crew of 3 but mostly busy/paused: clickers likely offline (parked)"
+        end
+        if team and team >= 3 and not f.online and rec and (rec.lastState == "busy" or rec.lastState == "paused") then
+            return "PAPER", 3, "crew of 3, last seen " .. tostring(rec.lastState) .. ", now off the list"
+        end
+        if team and team >= 3 and f.online and state == "paused" and mostlyNotOpen then
+            return "PAPER", 2, "crew of 3 but mostly paused"
+        end
+        if f.online and seats ~= nil and seats <= 0 then
+            return "FULL", 2, "0 free seats (group/raid full): not free to take a rider now"
+        end
+        if team and team >= 3 and f.online and state == "open" then
+            return "CREW3", 1, "full crew in group and open (throughput, not rank)"
+        end
+        if team and team >= 2 and f.online then
+            return "CREW" .. tostring(floor(team)), 1, "crew in group (displayed only, no rank boost)"
+        end
+        return "", 0, ""
+    end
+
+    function Live.PrintSnipe()
+        Live.HookWuber()
+        Live.Sample()
+        Live.Build()
+        local W = WuberW()
+        WA.Print("snipe scan: weak tops + paper-tiger crews (big team on paper, not taking riders now)")
+        WA.Print("  to take #1 without extra accounts: be OPEN + first-hand heard, seats > 0,")
+        WA.Print("  0 ahead / 0 queued, fare at the lowest close fare of the place (Wuber shares")
+        WA.Print("  close fares in turns), stay at ONE place, keep the fare steady.")
+        local shown = 0
+        local DL = W and W.DriverList
+        if W and type(DL) == "table" and type(DL.OpenFor) == "function" and #Live.places > 0 then
+            for i = 1, #Live.places do
+                local place = Live.places[i].place
+                local ok, list = pcall(DL.OpenFor, place)
+                if ok and type(list) == "table" and #list > 0 then
+                    local top = list[1]
+                    local free = type(DL.FreeOnly) == "function" and DL.FreeOnly(top)
+                    local rec = Live.Track() and top.key and Live.Track().drivers[top.key]
+                    local tag, _, why = Live.SnipeFlag({ team = top.team, seats = top.seats, state = top.state,
+                        online = true, ahead = top.ahead, queue = top.queue, told = top.told, rec = rec })
+                    if not free or tag ~= "" then
+                        shown = shown + 1
+                        WA.Print(string.format("  SNIPE %-18s top: %s (%s, %s, team %s, seats %s, ahead %s, queue %s)%s%s",
+                            place, top.name or "?", top.state or "?", fmtCoin(Live.PriceOf(W, top)),
+                            tostring(top.team or "?"), tostring(top.seats or "?"),
+                            tostring(top.ahead or 0), tostring(top.queue or 0),
+                            free and "" or " [not free now]",
+                            (tag ~= "" and (" [" .. tag .. ": " .. why .. "]")) or ""))
+                    end
+                end
+                if shown >= 12 then break end
+            end
+        end
+        if shown == 0 then WA.Print("  no weak top right now at tracked places") end
+        local papers = {}
+        for i = 1, #Live.drivers do
+            local d = Live.drivers[i]
+            local rec = Live.Track() and d.key and Live.Track().drivers[d.key]
+            local tag, score, why = Live.SnipeFlag({ team = d.team, seats = d.seats, state = d.state,
+                online = true, ahead = d.ahead, queue = d.queueN, told = d.told, rec = rec })
+            if tag == "PAPER" or tag == "FULL" then
+                papers[#papers + 1] = { d = d, tag = tag, why = why, score = score }
+            end
+        end
+        table.sort(papers, function(a, b) return a.score > b.score end)
+        for i = 1, Min(10, #papers) do
+            local p = papers[i]
+            WA.Print(string.format("  %s %-16s @ %-18s %s team %s seats %s - %s",
+                p.tag, p.d.name, p.d.dest, p.d.state, tostring(p.d.team or "?"), tostring(p.d.seats or "?"), p.why))
+        end
+        if #papers == 0 then WA.Print("  no paper-tiger / full-raid drivers heard right now") end
+    end
 end
 
 --=======================================================================
@@ -3481,6 +3585,10 @@ do
                 rec.lastSeen = nowE
                 if type(d.dest) == "string" and d.dest ~= "" then rec.lastPlace = d.dest end
                 rec.lastPrice = Live.PriceOf(W, d)
+                -- crew / raid-fill snapshot (beacon fields: team = crew in group 1-3, seats = free seats)
+                rec.lastTeam = tonumber(d.team)
+                rec.lastSeats = tonumber(d.seats)
+                rec.lastAhead = tonumber(d.ahead) or 0
                 local st = (d.state == "open" or d.state == "busy" or d.state == "paused") and d.state or "paused"
                 rec.lastState = st
 
@@ -3828,6 +3936,7 @@ do
         { key = "trades",   label = "Sold",     w = 44,  tip = "Sold = successful sales/trades: every time this driver disappears from Wuber's open list (gets a customer / busy, pauses or logs off) and appears open again, counted once with the zone and fare seen at disappearance." },
         { key = "gold",     label = "Gold",     w = 84,  tip = "Gold = estimated earnings: completed summons x fare seen when each summon completed (guild-house free rides count 0)." },
         { key = "seen",     label = "Seen",     w = 42,  tip = "Seen = how long ago this driver was last heard." },
+        { key = "snipe",    label = "Team",     w = 64,  tip = "Team = Wuber crew in group (1-3) + raid-fill flag. PAPER = crew of 3 on paper but mostly busy/paused/off-list (clickers offline: Wuber parks them busy or drops them, so they are not really taking riders). FULL = 0 free seats (group/raid stuffed). Crew size and verified rank give NO rank boost in current Wuber; a full raid lowers seats and rank. Run /wab snipe for weak-top spots." },
     }
 
     local Crew = { sort = "gold", asc = false, sel = nil, rows = {}, lastRefresh = 0 }
@@ -3850,6 +3959,13 @@ do
                         state = type(d.state) == "string" and d.state or "?",
                         price = Live.PriceOf(W, d),
                         queue = (tonumber(d.ahead) or 0) + (tonumber(d.queue) or 0),
+                        ahead = tonumber(d.ahead) or 0,
+                        queueN = tonumber(d.queue) or 0,
+                        team = tonumber(d.team),
+                        seats = tonumber(d.seats),
+                        told = d.told == true or nil,
+                        creator = d.creator == true or nil,
+                        rankNow = tonumber(d.rank),
                         ago = tonumber(d.heard) and Max(0, now - d.heard) or nil,
                     }
                 end
@@ -3895,7 +4011,18 @@ do
                 trackedHours = hCount,
                 rec = rec,
                 online = od ~= nil,
+                team = (od and od.team) or tonumber(rec.lastTeam),
+                seats = (od and od.seats ~= nil and od.seats) or tonumber(rec.lastSeats),
+                ahead = (od and od.ahead) or tonumber(rec.lastAhead) or 0,
             }
+            if Live.SnipeFlag then
+                local tag, score, why = Live.SnipeFlag({ team = row.team, seats = row.seats,
+                    state = row.state, online = row.online, ahead = row.ahead,
+                    queue = od and od.queueN or 0, told = od and od.told, rec = rec })
+                row.snipeTag, row.snipeScore, row.snipeWhy = tag, score, why
+            else
+                row.snipeTag, row.snipeScore, row.snipeWhy = "", 0, ""
+            end
             rows[#rows + 1] = row
             if row.online then onlineN = onlineN + 1 end
             tGold, tSum, tSec = tGold + row.totalGold, tSum + row.totalSummons, tSec + row.totalSecs
@@ -3913,6 +4040,7 @@ do
             elseif sortKey == "summons" then return r.totalSummons
             elseif sortKey == "trades" then return r.trades
             elseif sortKey == "seen" then return r.ago or 1e12
+            elseif sortKey == "snipe" then return r.snipeScore or 0
             end
             return r.totalGold
         end
@@ -4005,6 +4133,7 @@ do
                 row.fs[8]:SetText((e.trades or 0) > 0 and tostring(e.trades) or "-")
                 row.fs[9]:SetText((e.totalGold or 0) > 0 and fmtCoin(e.totalGold) or "-")
                 row.fs[10]:SetText(e.online and fmtAgo(e.ago) or "-")
+                row.fs[11]:SetText(e.snipeTag ~= "" and e.snipeTag or ((e.team and e.team > 1) and (tostring(floor(e.team)) .. " crew") or "-"))
                 row:Show()
                 used = i
             end
@@ -4032,11 +4161,12 @@ do
                 local lastTxt = lt and string.format("last sale %s > %s %s (%s)",
                     lt.from or "?", lt.to or "?", fmtCoin(lt.copper or lt.price or 0), Live.FmtDur(lt.dur or 0)) or "no sales yet"
                 crewInfo.fs:SetFormattedText(
-                    "%s: %s, %d sum, sold %d (%s), up %s | today %s, %d sum | this hr %d sum / %s | avg %.1f sum/h | top: %s | %s",
+                    "%s: %s, %d sum, sold %d (%s), up %s | today %s, %d sum | this hr %d sum / %s | avg %.1f sum/h | top: %s | %s%s",
                     selRow.name, fmtCoin(selRow.totalGold), selRow.totalSummons,
                     selRow.trades or 0, fmtCoin(selRow.tradeGold or 0), Live.FmtDur(selRow.totalSecs),
                     fmtCoin(selRow.todayGold), selRow.todaySummons,
-                    selRow.hourSummons or 0, fmtCoin(selRow.hourGold or 0), avgPerH, topPlace, lastTxt)
+                    selRow.hourSummons or 0, fmtCoin(selRow.hourGold or 0), avgPerH, topPlace, lastTxt,
+                    (selRow.snipeTag == "PAPER" or selRow.snipeTag == "FULL") and (" | " .. selRow.snipeTag .. ": " .. (selRow.snipeWhy or "")) or "")
                 crewGraphLbl.fs:SetFormattedText("GOLD PER DAY (est, last 14 days) - %s", selRow.name)
                 local series = {}
                 local nowE = time()
@@ -5336,6 +5466,7 @@ SlashCmdList["WUBERABUSE"] = function(msg)
     if cmd == "places"  then Live.PrintPlaces() return end
     if cmd == "drivers" then Live.PrintDrivers() return end
     if cmd == "trades" or cmd == "sales" then Live.PrintTrades(arg) return end
+    if cmd == "snipe" then Live.PrintSnipe() return end
     WA.Print("commands: on off scan probe detect go now invite live crew riders customers spots best places drivers trades record play reset")
 end
 

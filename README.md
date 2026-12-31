@@ -80,6 +80,29 @@ Wuber does not broadcast other drivers' customer lists or trades, so v1.5.4 adds
 > reopens is counted as one sale. The log shows the reason and gap duration so you can tell a
 > real ride from a break.
 
+### Snipe / paper-tiger crews (v1.5.5)
+
+Investigated against Wuber's own sort (`Net/DriverList.lua`): the rider-facing order is
+**standing** (open → busy → paused, first-hand before told) → guild-house/WUBER HOUR → fare
+weighted **+15% per rider ahead/queued** → a per-rider hash tiebreak. **Crew size (`team`)
+and verified rank decide nothing**, and stuffing the raid with extra accounts *hurts*:
+`seats = maxGroup - groupSize - invited`, so a full raid broadcasts **0 seats = busy and not
+free**. A crew whose clickers are offline is worse: Wuber beacons it `busy` forever
+(parked) or drops it from the list entirely.
+
+v1.5.5 therefore hunts the inverse — teams that look strong on paper but are not taking riders:
+
+- **Crew tab `Team` column** — `PAPER` (crew of 3, mostly busy/paused or last seen busy then
+  off-list: clickers likely offline), `FULL` (0 free seats: group/raid stuffed), `CREW3` /
+  `CREW2` (real crew in group, throughput only). Sortable; the driver detail line explains why.
+- **`/wab snipe`** — per-place weak-#1 scan using Wuber's own `OpenFor` order (top driver not
+  free now, or flagged) plus the current paper-tiger/full-raid list.
+
+To take #1 **without extra accounts**, use the levers Wuber actually sorts by: be `open` and
+heard first-hand, keep `seats > 0` with **0 ahead / 0 queued**, price at the place's lowest
+*close* fare (Wuber shares close fares in turns — no need to undercut), stay at **one place**
+(roaming drivers get demoted to paused), and keep the fare steady (price rises settle in slowly).
+
 ---
 
 ## What it does
