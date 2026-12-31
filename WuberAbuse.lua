@@ -28,7 +28,7 @@ gmatch        = _G.gmatch        or string.gmatch
 tinsert       = _G.tinsert       or table.insert
 tremove       = _G.tremove       or table.remove
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.2"
+WA.Name, WA.Version = ADDON_NAME, "1.5.3"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -2469,6 +2469,28 @@ function Live.Track()
     if type(t.cust) ~= "table" then t.cust = {} end
     if type(t.cust.live) ~= "table" then t.cust.live = {} end
     if type(t.cust.history) ~= "table" then t.cust.history = {} end
+    -- schema 2 (v1.5.3): old versions counted every free-seat drop (invites, crew joins,
+    -- declines) as a completed summon. Reset completion counters once; keep uptime/places,
+    -- clear rank baselines so Wuber's verified counter starts fresh without counting lifetime.
+    if tonumber(t.version) ~= 2 then
+        t.version = 2
+        t.placeHour = nil
+        if type(t.drivers) == "table" then
+            for _, rec in pairs(t.drivers) do
+                if type(rec) == "table" then
+                    rec.summonTotal, rec.goldTotal = nil, nil
+                    rec.hours, rec.placeGold, rec.placeSecs = nil, nil, nil
+                    rec.prev, rec.pending, rec.events, rec.rank = nil, nil, nil, nil
+                    rec._seenAt = nil
+                    if type(rec.days) == "table" then
+                        for _, dd in pairs(rec.days) do
+                            if type(dd) == "table" then dd.summons, dd.gold = 0, 0 end
+                        end
+                    end
+                end
+            end
+        end
+    end
     return t
 end
 
@@ -3235,13 +3257,112 @@ end
 --=======================================================================
 do
     -- ---------------------------------------------------------- sampling
-    -- Drivers: uptime, time per place, daily history, summons + gold estimates.
-    -- (Wuber only broadcasts driver status/price; seat drops / busy->open are
-    --  our estimate of summons, times their fare = estimated gold.)
+    -- Drivers: uptime, time per place, daily history, completed summons + gold.
+    -- Two independent completion signals are merged per driver:
+    --   1) Wuber's verified-summon counter (driver beacon field 22, d.rank): lifetime count that
+    --      increases when a rider who booked through Wuber arrives by a summon. Delta = completed ride.
+    --   2) Seat-cycle fallback (for riders without Wuber / non-app customers): a free-seat drop opens a
+    --      pending invite; it only counts when seats are freed again after a real ride dwell, or after
+    --      a ride-length timeout. Declined invites (seats back in <8s) are ignored.
+    -- The two sources are paired one-to-one inside a 5-minute window so a verified ride is never
+    -- counted twice (union of both, not sum): max(verified, seat-cycle) rather than inflated totals.
     function Live.SampleDrivers()
         local W = WuberW()
         local tr = Live.Track()
         if not tr then return end
+        local MATCH_WINDOW, MIN_SEAT_DWELL = 300, 15
+
+        local function AddEvent(rec, nowE, src)
+            rec.events = type(rec.events) == "table" and rec.events or {}
+            local ev = rec.events
+            ev[#ev + 1] = { at = nowE, src = src }
+            for i = #ev, 1, -1 do
+                local e = ev[i]
+                if type(e) ~= "table" or (nowE - (tonumber(e.at) or 0)) > MATCH_WINDOW then tremove(ev, i) end
+            end
+            while #ev > 60 do tremove(ev, 1) end
+        end
+
+        -- FIFO: take the oldest unmatched completion of the given source inside MATCH_WINDOW
+        local function PopEvent(rec, nowE, wantSrc)
+            local ev = rec.events
+            if type(ev) ~= "table" then return false end
+            for i = 1, #ev do
+                local e = ev[i]
+                if type(e) ~= "table" then
+                    tremove(ev, i)
+                elseif e.src == wantSrc then
+                    local dt = math.abs(nowE - (tonumber(e.at) or 0))
+                    if dt <= MATCH_WINDOW then tremove(ev, i); return true end
+                end
+            end
+            return false
+        end
+
+        -- FIFO: take the oldest pending seat invite inside MATCH_WINDOW
+        local function PopPending(rec, nowE)
+            local pend = rec.pending
+            if type(pend) ~= "table" then return nil end
+            for i = 1, #pend do
+                local p = pend[i]
+                if type(p) == "table" then
+                    local age = nowE - (tonumber(p.at) or nowE)
+                    if age >= 0 and age <= MATCH_WINDOW then tremove(pend, i); return p end
+                else
+                    tremove(pend, i)
+                end
+            end
+            return nil
+        end
+
+        local function AddSummon(rec, k, tr, count, price, nowE, source, placeOverride)
+            count = floor(tonumber(count) or 0)
+            if count <= 0 then return end
+            price = Max(0, floor(tonumber(price) or 0))
+            local gold = count * price
+            local dayKey = date("%Y%m%d", nowE)
+            local dd = rec.days[dayKey]
+            if type(dd) ~= "table" then dd = { secs = 0, open = 0, summons = 0, gold = 0 }; rec.days[dayKey] = dd end
+            rec.summonTotal = (tonumber(rec.summonTotal) or 0) + count
+            rec.goldTotal = (tonumber(rec.goldTotal) or 0) + gold
+            dd.summons = (tonumber(dd.summons) or 0) + count
+            dd.gold = (tonumber(dd.gold) or 0) + gold
+            local hk = floor(nowE / 3600)
+            rec.hours = type(rec.hours) == "table" and rec.hours or {}
+            local hb = rec.hours[hk]
+            if type(hb) ~= "table" then hb = { summons = 0, gold = 0 }; rec.hours[hk] = hb end
+            hb.summons = (tonumber(hb.summons) or 0) + count
+            hb.gold = (tonumber(hb.gold) or 0) + gold
+            local place = placeOverride or rec.lastPlace
+            if type(place) == "string" and place ~= "" then
+                tr.placeHour = type(tr.placeHour) == "table" and tr.placeHour or {}
+                local pp = tr.placeHour[place]
+                if type(pp) ~= "table" then pp = {}; tr.placeHour[place] = pp end
+                local pb = pp[hk]
+                if type(pb) ~= "table" then pb = { summons = 0, gold = 0 }; pp[hk] = pb end
+                pb.summons = (tonumber(pb.summons) or 0) + count
+                pb.gold = (tonumber(pb.gold) or 0) + gold
+                rec.placeGold = type(rec.placeGold) == "table" and rec.placeGold or {}
+                rec.placeGold[place] = (tonumber(rec.placeGold[place]) or 0) + gold
+            end
+            Live._summons = type(Live._summons) == "table" and Live._summons or {}
+            Live._summons[#Live._summons + 1] = {
+                at = nowE, driverKey = k, driver = rec.name, place = place,
+                count = count, price = price, gold = gold, source = source,
+            }
+        end
+
+        local function ConfirmPending(rec, k, tr, idx, nowE, fallbackPrice)
+            local pend = rec.pending
+            local p = type(pend) == "table" and pend[idx] or nil
+            if not p then return end
+            tremove(pend, idx)
+            if PopEvent(rec, nowE, "rank") then return end -- already counted by Wuber verified rank
+            local price = tonumber(p.price) or 0
+            if price <= 0 then price = tonumber(fallbackPrice) or 0 end
+            AddSummon(rec, k, tr, 1, price, nowE, "seat", p.place)
+            AddEvent(rec, nowE, "seat")
+        end
         local list = (W and type(W.drivers) == "table") and W.drivers or {}
         local nowE = time()
         local dayKey = date("%Y%m%d", nowE)
@@ -3256,6 +3377,8 @@ do
                 rec.name = d.name
                 local gap = rec._seenAt and (nowE - rec._seenAt) or 999
                 if gap > 15 then rec.prev = nil end
+                if gap > 60 then rec.pending = nil; rec.events = nil end
+                if gap > 300 then rec.rank = nil end
                 rec.lastSeen = nowE
                 if type(d.dest) == "string" and d.dest ~= "" then rec.lastPlace = d.dest end
                 rec.lastPrice = Live.PriceOf(W, d)
@@ -3279,56 +3402,97 @@ do
                         if rec.lastPlace then
                             rec.places = type(rec.places) == "table" and rec.places or {}
                             rec.places[rec.lastPlace] = (tonumber(rec.places[rec.lastPlace]) or 0) + dt
+                            rec.placeSecs = type(rec.placeSecs) == "table" and rec.placeSecs or {}
+                            rec.placeSecs[rec.lastPlace] = (tonumber(rec.placeSecs[rec.lastPlace]) or 0) + dt
                             dd.place = rec.lastPlace
                         end
                     end
                 end
 
-                -- summons estimate: group seats dropped (fallback busy -> open when seats unknown)
+                local price = (d.guildHouse == true) and 0 or Max(0, floor(tonumber(rec.lastPrice) or 0))
                 local seats = tonumber(d.seats)
                 local prev = rec.prev
-                local summon = 0
+
+                -- 1) seat-cycle fallback: drop opens pending invite, rise/timeout completes it
                 if type(prev) == "table" then
-                    if seats and prev.seats and seats < prev.seats and (prev.seats - seats) <= 4 then
-                        summon = prev.seats - seats
+                    if seats and prev.seats then
+                        local diff = (tonumber(prev.seats) or 0) - seats
+                        if diff > 0 and diff <= 4 then
+                            rec.pending = type(rec.pending) == "table" and rec.pending or {}
+                            for _ = 1, diff do
+                                rec.pending[#rec.pending + 1] = { at = nowE, price = price, place = rec.lastPlace }
+                            end
+                        elseif diff < 0 and -diff <= 4 then
+                            local rise = -diff
+                            for _ = 1, rise do
+                                local pend = rec.pending
+                                if type(pend) == "table" and #pend > 0 then
+                                    local age = nowE - (tonumber(pend[1].at) or nowE)
+                                    if age >= MIN_SEAT_DWELL then
+                                        ConfirmPending(rec, k, tr, 1, nowE, price)
+                                    else
+                                        tremove(pend, 1) -- declined invite / quick chair change
+                                    end
+                                end
+                            end
+                        end
                     elseif not seats and prev.state == "busy" and d.state == "open" then
-                        summon = 1
+                        -- old/third-party drivers with no seats field: busy -> open is the only cycle
+                        if PopEvent(rec, nowE, "rank") then
+                            -- already counted by verified rank
+                        else
+                            AddSummon(rec, k, tr, 1, price, nowE, "seat")
+                            AddEvent(rec, nowE, "seat")
+                        end
                     end
                 end
-                if summon > 0 then
-                    local price = tonumber(rec.lastPrice) or 0
-                    local gold = summon * price
-                    if not dd then
-                        dd = { secs = 0, open = 0, summons = 0, gold = 0 }
-                        rec.days[dayKey] = dd
+
+                -- 2) Wuber verified summons counter (lifetime field 22)
+                local rank = tonumber(d.rank)
+                if rank and rank >= 1 then rank = floor(rank) else rank = nil end
+                if rank then
+                    if rec.rank == nil then
+                        rec.rank = rank -- first observation: baseline only, never count lifetime
+                    elseif rank > rec.rank then
+                        local delta = floor(rank - rec.rank)
+                        rec.rank = rank
+                        if delta > 50 then delta = 50 end
+                        for _ = 1, delta do
+                            local p = PopPending(rec, nowE)
+                            if p then
+                                -- rank confirms a seat invite: count once with the fare/place seen at invite
+                                local pp = tonumber(p.price) or 0
+                                if pp <= 0 then pp = price end
+                                AddSummon(rec, k, tr, 1, pp, nowE, "rank", p.place)
+                            elseif PopEvent(rec, nowE, "seat") then
+                                -- pair with a confirmed seat completion already counted
+                            else
+                                AddSummon(rec, k, tr, 1, price, nowE, "rank")
+                                AddEvent(rec, nowE, "rank")
+                            end
+                        end
+                    elseif rank < rec.rank then
+                        rec.rank = rank
                     end
-                    rec.summonTotal = (tonumber(rec.summonTotal) or 0) + summon
-                    rec.goldTotal = (tonumber(rec.goldTotal) or 0) + gold
-                    dd.summons = (tonumber(dd.summons) or 0) + summon
-                    dd.gold = (tonumber(dd.gold) or 0) + gold
-                    -- per hour of this driver (14 days kept) + per place per hour
-                    local hk = floor(nowE / 3600)
-                    rec.hours = type(rec.hours) == "table" and rec.hours or {}
-                    local hb = rec.hours[hk]
-                    if type(hb) ~= "table" then hb = { summons = 0, gold = 0 }; rec.hours[hk] = hb end
-                    hb.summons = (tonumber(hb.summons) or 0) + summon
-                    hb.gold = (tonumber(hb.gold) or 0) + gold
-                    if rec.lastPlace and rec.lastPlace ~= "" then
-                        tr.placeHour = type(tr.placeHour) == "table" and tr.placeHour or {}
-                        local pp = tr.placeHour[rec.lastPlace]
-                        if type(pp) ~= "table" then pp = {}; tr.placeHour[rec.lastPlace] = pp end
-                        local pb = pp[hk]
-                        if type(pb) ~= "table" then pb = { summons = 0, gold = 0 }; pp[hk] = pb end
-                        pb.summons = (tonumber(pb.summons) or 0) + summon
-                        pb.gold = (tonumber(pb.gold) or 0) + gold
-                    end
-                    -- queue event for rider tracker
-                    Live._summons = type(Live._summons) == "table" and Live._summons or {}
-                    Live._summons[#Live._summons + 1] = {
-                        at = nowE, driverKey = k, driver = rec.name,
-                        place = rec.lastPlace, count = summon, price = price, gold = gold,
-                    }
+                elseif rec.rank ~= nil then
+                    rec.rank = nil
                 end
+
+                -- 3) pending seat cycle timeout: rider joined/paid but driver never freed the seat
+                if type(rec.pending) == "table" and #rec.pending > 0 then
+                    local wait = (tonumber(d.avgSummon) or 60) + 60
+                    if wait < 120 then wait = 120 elseif wait > 420 then wait = 420 end
+                    local i = 1
+                    while i <= #rec.pending do
+                        local age = nowE - (tonumber(rec.pending[i].at) or nowE)
+                        if age >= wait then
+                            ConfirmPending(rec, k, tr, i, nowE, price)
+                        else
+                            i = i + 1
+                        end
+                    end
+                end
+
                 rec.prev = { seats = seats, state = d.state }
             end
         end
@@ -3510,10 +3674,10 @@ do
         { key = "location", label = "Location", w = 134, tip = "Last known location where this driver was seen." },
         { key = "state",    label = "St",       w = 42,  tip = "State: open (violet), busy (gold), paused (grey), offline." },
         { key = "price",    label = "Price",    w = 62,  tip = "Last fare seen for this driver." },
-        { key = "sumHour",  label = "S/h",      w = 46,  tip = "S/h = summons this hour, recorded by WuberAbuse." },
+        { key = "sumHour",  label = "S/h",      w = 46,  tip = "S/h = completed summons in the current hour (Wuber verified-rank + seat-cycle union)." },
         { key = "uptime",   label = "Up",       w = 54,  tip = "Up = tracked uptime (total time this driver was seen online)." },
-        { key = "summons",  label = "Sum",      w = 40,  tip = "Sum = total summons recorded for this driver." },
-        { key = "gold",     label = "Gold",     w = 84,  tip = "Gold = total recorded earnings of this driver." },
+        { key = "summons",  label = "Sum",      w = 40,  tip = "Sum = completed summons: Wuber verified-rank increases merged with seat-cycle completions (declined invites ignored, verified rides never double counted)." },
+        { key = "gold",     label = "Gold",     w = 84,  tip = "Gold = estimated earnings: completed summons x fare seen when each summon completed (guild-house free rides count 0)." },
         { key = "seen",     label = "Seen",     w = 42,  tip = "Seen = how long ago this driver was last heard." },
     }
 
@@ -3746,8 +3910,8 @@ do
         { key = "waiting",  label = "Wait",      w = 44,  tip = "Wait: customers currently waiting for a summon at this place." },
         { key = "orders",   label = "Ask/h",     w = 50,  tip = "Ask/h: summon requests heard at this place in the last hour." },
         { key = "bestHour", label = "Best hr",   w = 54,  tip = "Best hr: the hour of day (00:00-23:00) with the highest estimated gold per hour." },
-        { key = "bestGold", label = "Best g/h",  w = 96,  tip = "Best g/h: highest estimated gold per hour across all hours of the day." },
-        { key = "curGold",  label = "Est g/h",   w = 108, tip = "Est g/h: estimated gold per hour right now = demand/h x fare / open drivers." },
+        { key = "bestGold", label = "Best g/h",  w = 96,  tip = "Best g/h: highest gold per hour across all hours of the day (observed tracked rate or demand estimate)." },
+        { key = "curGold",  label = "Gold/h",    w = 108, tip = "Gold/h: observed gold per hour per tracked driver at this place (completed summons / tracked online time). Falls back to demand/h x fare / open drivers when no tracked data yet." },
     }
 
     local Spots = { sort = "curGold", asc = false, sel = nil, rows = {}, lastRefresh = 0 }
@@ -3787,6 +3951,25 @@ do
             curHod = tonumber(date("%H", tonumber(tr.cur.hour) * 3600)) or 0
         end
         local curPlaces = (tr and type(tr.cur) == "table" and type(tr.cur.places) == "table") and tr.cur.places or {}
+
+        -- Observed gold/hour per driver at each place from tracked completed rides / tracked online time.
+        local obs = {}
+        if tr and type(tr.drivers) == "table" then
+            for _, rec in pairs(tr.drivers) do
+                if type(rec) == "table" and type(rec.placeSecs) == "table" then
+                    for place, sec in pairs(rec.placeSecs) do
+                        sec = tonumber(sec) or 0
+                        if type(place) == "string" and sec > 0 then
+                            local o = obs[place]
+                            if not o then o = { secs = 0, gold = 0, drivers = 0 }; obs[place] = o end
+                            o.secs = o.secs + sec
+                            o.gold = o.gold + ((type(rec.placeGold) == "table" and tonumber(rec.placeGold[place])) or 0)
+                            o.drivers = o.drivers + 1
+                        end
+                    end
+                end
+            end
+        end
 
         local rows = {}
         for _, place in ipairs(names) do
@@ -3832,9 +4015,17 @@ do
                 if est > bestG then bestG, bestH = est, h end
             end
 
+            local ob = obs[place]
+            local obsGold = (ob and ob.secs >= 1800) and (ob.gold / (ob.secs / 3600)) or 0
             local curEst = perHour[hodNow] or 0
-            if curEst <= 0 and liveAsk > 0 and livePrice > 0 then
-                curEst = liveAsk * livePrice / Max(1, liveOpen)
+            if liveAsk > 0 and livePrice > 0 then
+                local formula = liveAsk * livePrice / Max(1, liveOpen)
+                if formula > curEst then curEst = formula end
+            end
+            if obsGold > 0 then
+                curEst = Max(curEst, obsGold)
+                if obsGold > (perHour[hodNow] or 0) then perHour[hodNow] = obsGold end
+                if obsGold > bestG then bestG, bestH = obsGold, hodNow end
             end
             local score = curEst
             if liveOpen == 0 and (liveWait + liveBounty) > 0 and livePrice > 0 then
@@ -3853,6 +4044,9 @@ do
                 bestHour = bestH,
                 bestGold = bestG,
                 curGold = curEst,
+                obsGold = obsGold,
+                obsDrivers = ob and ob.drivers or 0,
+                obsSecs = ob and ob.secs or 0,
                 score = score,
             }
         end
@@ -3894,7 +4088,7 @@ do
         spotsPage = p
         spotsTitle = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
         spotsTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -2)
-        Tip(spotsTitle, "Best spots", "Estimated gold per hour = demand/h x fare / open drivers. Click a column header to sort; click a row to draw its 24h gold/hour curve below. Hover short column names for their meaning.")
+        Tip(spotsTitle, "Best spots", "Gold/h = observed tracked-driver gold per hour at the place (from completed summons / tracked online time), or demand/h x fare / open drivers when there is no tracked data yet. Click a column header to sort; click a row to draw its 24h gold/hour curve below.")
         spotsGrid = MakeGrid(p, SPOT_COLS, 5, nil, function(key)
             Spots.sel = key
             Spots.lastRefresh = 0
@@ -3948,7 +4142,7 @@ do
             Spots.lastRefresh = t
             Spots.Build()
 
-            spotsTitle.fs:SetText("BEST SPOTS  (est gold/h = demand/h x fare / open drivers; click header to sort, row for 24h curve)")
+            spotsTitle.fs:SetText("BEST SPOTS  (gold/h = observed tracked-driver rate, else demand/h x fare / drivers; click header, row for 24h curve)")
 
             for i, c in ipairs(SPOT_COLS) do
                 local h = spotsGrid.headers[i]
@@ -4434,10 +4628,10 @@ do
         { key = "name",  label = "Rider",   w = 112, tip = "Rider (driver) name. Click a row to draw his last-12-hours summons chart." },
         { key = "loc",   label = "Location", w = 126, tip = "Current location of the rider." },
         { key = "st",    label = "St",      w = 40,  tip = "State: open (violet), busy (gold), paused (grey), off = offline." },
-        { key = "sumH",  label = "S/h",     w = 42,  tip = "S/h = summons completed by this rider in the current hour." },
-        { key = "goldH", label = "G/h",     w = 76,  tip = "G/h = gold earned by this rider in the current hour (observed payouts)." },
-        { key = "avgS",  label = "Avg S/h", w = 50,  tip = "Avg S/h = average summons per hour online (last 12 tracked hours)." },
-        { key = "avgG",  label = "Avg G/h", w = 76,  tip = "Avg G/h = average gold per hour online (last 12 tracked hours)." },
+        { key = "sumH",  label = "S/h",     w = 42,  tip = "S/h = completed summons by this rider in the current hour (Wuber verified rank + seat-cycle union)." },
+        { key = "goldH", label = "G/h",     w = 76,  tip = "G/h = estimated gold from completed summons in the current hour (fare seen at completion)." },
+        { key = "avgS",  label = "Avg S/h", w = 50,  tip = "Avg S/h = total completed summons / tracked online hours (14-day tracked data)." },
+        { key = "avgG",  label = "Avg G/h", w = 76,  tip = "Avg G/h = total estimated gold / tracked online hours (14-day tracked data)." },
         { key = "peak",  label = "Peak",    w = 48,  tip = "Peak = best hour: most summons this rider made in a single tracked hour." },
     }
     local RLOC_COLS = {

@@ -28,6 +28,33 @@ Single file, no libraries, no dependencies besides Wuber itself.
   14-day own gold) are drawn area/line charts with horizontal + vertical gridlines, value and
   time axes, a gradient fill, point markers and a hover crosshair with a detailed tooltip.
 
+## Summon & gold tracking (v1.5.3)
+
+Wuber broadcasts a driver's **verified summons** count (`d.rank`, a lifetime counter Wuber only
+increases for confirmed app rides). v1.5.3 uses it together with a seat-cycle fallback and
+de-duplicates the two:
+
+- **Verified rank deltas** — first sighting is only a baseline (lifetime rank is never counted).
+  Every later increase adds a completed summon. If it matches a pending seat invite, the fare
+  and location seen at invite time are used.
+- **Seat-cycle fallback** — a `FreeSeats` drop (up to 4) opens a pending invite instead of
+  counting immediately. It completes when seats come back after at least 15 seconds, or after a
+  ride-length timeout (clamped 120–420 s, scaled by the driver's average summon time). Quick
+  declines (seat returns in under 15 s) are ignored.
+- **No double counting** — rank and seat signals are paired FIFO one-to-one. Guild-house/free
+  rides still count as summons but add **0 gold**.
+- **Gold** = completed summons × fare observed for that ride (0 for guild-house rides).
+- **Spots observed Gold/h** — tracked drivers' completed gold divided by their tracked online
+  seconds at each place (shown once a place has 30+ minutes of driver time); falls back to the
+  hour-of-day demand formula when there is not enough observed data.
+- **One-time reset** — old v1.5.2 summon/gold totals were collected with the broken
+  instant-seat-drop heuristic, so the first `/reload` migrates tracking to schema 2 and resets
+  those counters (uptime and time-per-place are kept).
+
+> Note: Wuber does not publish other players' ledgers. **Verified rank** is exact for app rides
+> that a rider reports; seat cycles catch non-app rides heuristically. Treat other drivers'
+> gold and summon counts as strong estimates, not a receipt. Your own drive log is exact.
+
 ---
 
 ## What it does
@@ -70,13 +97,15 @@ Single file, no libraries, no dependencies besides Wuber itself.
   peak bounty riders, lowest fare. Kept 48 hours in `WuberAbuseDB.history`, works on a
   level 1 character — no need to be a driver or to have the window open.
 - **Driver tracking (Crew tab)**: per driver, persisted across logout/login: uptime, time per
-  place, estimated summons (observed party-seat drops / busy -> open transitions) and estimated
-  gold (summons x fare). Sort by gold, summons, uptime, price, etc. Click a driver row to see a
-  14-day gold-per-day chart and all-time/today details. Full 14-day daily history is saved too.
+  place, estimated completed summons (verified rank deltas + pending seat cycles, de-duplicated)
+  and estimated gold (summons x fare at completion; guild-house rides 0). Sort by gold, summons,
+  uptime, price, etc. Click a driver row to see a 14-day gold-per-day chart and all-time/today
+  details. Full 14-day daily history is saved too.
 - **Best spot & hours (Spots tab)**: aggregates orders, drivers, waiting, bounty and fares by
-  **hour of day** per location (persisted forever, up to 100 places) and estimates gold/hour =
-  demand/hour x fare / drivers. Shows the current best spot, best 3 hours for the selected place,
-  a 24-hour estimated gold/hour curve, and your own gold tracker (see below).
+  **hour of day** per location (persisted forever, up to 100 places). Uses **observed Gold/h**
+  from tracked drivers' completed rides / tracked time at that place once 30+ min of data exists,
+  otherwise estimates gold/hour = demand/hour x fare / drivers. Shows the current best spot, best
+  3 hours for the selected place, a 24-hour gold/hour curve, and your own gold tracker (see below).
 - **Riders tab (`/wab riders`)**: recommended location right now + per-rider summons/hour and
   gold/hour (this hour, average per hour online, best hour), a 12-hour summons-per-hour chart
   for the selected rider, and a locations overview (drivers, asks/h, fare, observed summons/h
@@ -92,8 +121,8 @@ Single file, no libraries, no dependencies besides Wuber itself.
   ranges (30 days). When Wuber's drive log is available, exact lifetime / session / today
   rides and gold from `Wuber.Drive` are shown; a 14-day daily net-change chart is drawn too.
 
-> Note: other drivers' gold and summon counts are **estimates** from what Wuber broadcasts
-> (seat drops / state changes x their current fare); Wuber does not publish other players'
+> Note: other drivers' gold and summon counts combine Wuber's broadcast **verified rank** with
+> pending seat cycles (fare at completion), de-duplicated; Wuber does not publish other players'
 > ledgers. Your own driver numbers from Wuber's drive log are exact.
 
 ### 5. Record & replay
@@ -190,8 +219,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 ### Live
 - Top line: Wuber loaded or not, drivers online (open/busy), number of places seen, orders heard this hour.
 - **DRIVERS ONLINE** table (6 visible rows, scroll with mouse wheel): Driver, Location, St,
-  Price (H tag when a WUBER HOUR fare), Q (queue), Up (recorded uptime), Sum (est. summons),
-  Gold (est. gold), Seen. Click headers to sort (including gold/summons/uptime).
+  Price (H tag when a WUBER HOUR fare), Q (queue), Up (recorded uptime), Sum (verified rank +
+  seat-cycle completions), Gold (summons x fare at completion), Seen. Click headers to sort
+  (including gold/summons/uptime).
 - **PLACES** table (5 visible rows): Place, Open, Busy, Wait, Ask/h, Bounty, Low, Ord/24h, Status.
   Click headers to sort; click a row to select it for the graph.
 - **HISTORY** graph: 24 bars = the last 24 hours of orders for the selected place. Hover for
@@ -230,8 +260,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 
 ### Spots
 - **BEST SPOTS** grid (5 visible rows, sortable, click a row to select): Place, Open, Wait,
-  Ask/h, Best hr, Best g/h, Est g/h (for the current hour). Estimate = demand/hour x fare /
-  open drivers, built from your persisted hour-of-day history plus live Wuber data.
+  Ask/h, Best hr, Best g/h, Gold/h (observed tracked drivers once 30+ min of data exists, else
+  demand/hour x fare / open drivers), built from your persisted hour-of-day history plus live
+  Wuber data.
 - **EST GOLD/HOUR BY TIME OF DAY** chart: 24 bars for the selected place, with the top 3 hours
   listed in the caption.
 - **YOUR GOLD**: current money, today's net change, exact Wuber drive-log earnings (lifetime /

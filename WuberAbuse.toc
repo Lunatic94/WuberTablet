@@ -2,7 +2,7 @@
 ## Title: Wuber Abuse
 ## Notes: Faster invites + always #1 Wuber summon spot.  /wab
 ## Author: you
-## Version: 1.5.2
+## Version: 1.5.3
 ## SavedVariables: WuberAbuseDB
 ## SavedVariablesPerCharacter: WuberAbuseCharDB
 ## OptionalDeps: Wuber
