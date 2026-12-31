@@ -6,11 +6,18 @@ and replaying Wuber's own calls.
 
 Single file, no libraries, no dependencies besides Wuber itself.
 
-## Tablet UI (v1.5.0)
+## Tablet UI (v1.5.2)
 
 - WuberAbuse is the **tablet companion** to Wuber's mobile-phone driver UI: it uses the same
   Inter fonts (`Wuber\Media\fonts`), the same night-violet / gold palette, pill tabs and flat
   cards as Wuber's `Theme/Tokens.lua`.
+- **Wuber glass + rounded tablet frame**: Wuber's own `rounded.tga`, `rounded_edge.tga` and
+  `shadow.tga` nine-slice art, 26px rounded corners, dark bezel, soft top sheen and Wuber's
+  default "mix" translucency (top ~80%, bottom ~88% glass). Cards, tabs and buttons use
+  Wuber's pill/14px radius.
+- **Tablet status bar**: clock + Wuber Abuse brand on the left, Dynamic Island pill in the
+  centre showing the active tab, and Wuber signal bars + battery on the right. A home
+  indicator pill at the bottom centre closes the window (minimap W or `/wab` reopens it).
 - The whole window is **resizable** (drag the lower-right corner). Default 1040x720, bounds
   860x600 to 1800x1200. Every tab, table, chart, label and the status bar lays itself out again
   for the new size. The size is saved per profile in `WuberAbuseDB.profiles[*].ui`.

@@ -28,7 +28,7 @@ gmatch        = _G.gmatch        or string.gmatch
 tinsert       = _G.tinsert       or table.insert
 tremove       = _G.tremove       or table.remove
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.1"
+WA.Name, WA.Version = ADDON_NAME, "1.5.2"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -986,7 +986,8 @@ local NINE = {
     L  = { 0, "c", "c", "1-c" }, M = { "c", "1-c", "c", "1-c" }, R = { "1-c", 1, "c", "1-c" },
     BL = { 0, "c", "1-c", 1 }, B = { "c", "1-c", "1-c", 1 }, BR = { "1-c", 1, "1-c", 1 },
 }
-local function MakeNine(frame, file, px, c, layer, sub)
+local function MakeNine(frame, file, px, c, layer, sub, expand)
+    local out = tonumber(expand) or 0
     local parts = {}
     for k, tc in pairs(NINE) do
         local ok, t = pcall(frame.CreateTexture, frame, nil, layer, nil, sub)
@@ -1000,10 +1001,10 @@ local function MakeNine(frame, file, px, c, layer, sub)
         t:SetTexCoord(a, b, d, e)
         parts[k] = t
     end
-    parts.TL:SetSize(px, px); parts.TL:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0)
-    parts.TR:SetSize(px, px); parts.TR:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, 0)
-    parts.BL:SetSize(px, px); parts.BL:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 0, 0)
-    parts.BR:SetSize(px, px); parts.BR:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, 0)
+    parts.TL:SetSize(px, px); parts.TL:SetPoint("TOPLEFT", frame, "TOPLEFT", -out, out)
+    parts.TR:SetSize(px, px); parts.TR:SetPoint("TOPRIGHT", frame, "TOPRIGHT", out, out)
+    parts.BL:SetSize(px, px); parts.BL:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", -out, -out)
+    parts.BR:SetSize(px, px); parts.BR:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", out, -out)
     parts.T:SetPoint("TOPLEFT", parts.TL, "TOPRIGHT"); parts.T:SetPoint("BOTTOMRIGHT", parts.TR, "BOTTOMLEFT")
     parts.B:SetPoint("TOPLEFT", parts.BL, "TOPRIGHT"); parts.B:SetPoint("BOTTOMRIGHT", parts.BR, "BOTTOMLEFT")
     parts.L:SetPoint("TOPLEFT", parts.TL, "BOTTOMLEFT"); parts.L:SetPoint("BOTTOMRIGHT", parts.BL, "TOPRIGHT")
@@ -1014,6 +1015,28 @@ end
 
 local function PainNine(parts, c, alpha)
     for _, t in pairs(parts) do t:SetVertexColor(c[1], c[2], c[3], alpha or c[4] or 1) end
+end
+
+-- Vertical glass gradient across a Wuber nine-slice: top row flat top colour,
+-- bottom row flat bottom colour, sides and centre blended with SetGradient (fallback flat).
+local function PaintNineGradient(parts, top, topA, bot, botA)
+    for k, t in pairs(parts) do
+        if k == "TL" or k == "T" or k == "TR" then
+            t:SetVertexColor(top[1], top[2], top[3], topA)
+        elseif k == "BL" or k == "B" or k == "BR" then
+            t:SetVertexColor(bot[1], bot[2], bot[3], botA)
+        else
+            local ok = false
+            if type(CreateColor) == "function" and t.SetGradient then
+                ok = pcall(function()
+                    t:SetGradient("VERTICAL", CreateColor(bot[1], bot[2], bot[3], botA), CreateColor(top[1], top[2], top[3], topA))
+                end)
+            end
+            if not ok then
+                t:SetVertexColor((top[1] + bot[1]) * 0.5, (top[2] + bot[2]) * 0.5, (top[3] + bot[3]) * 0.5, (topA + botA) * 0.5)
+            end
+        end
+    end
 end
 
 -- Panel(f, fillColor, alpha, _, _, borderColor, radius): rounded Wuber card.
@@ -1028,7 +1051,7 @@ local function Panel(f, r, g, b, a, border, radius)
         bc = border or TC.line
     end
     if type(bc) == "string" then bc = TC[bc] end
-    local rad = radius == nil and 10 or radius
+    local rad = radius == nil and 14 or radius
     if HAS_WUBER_ART and rad and rad > 0 then
         local s = f._wuRound
         if type(s) ~= "table" then s = nil end
@@ -1782,46 +1805,149 @@ else
     if frame.SetMinResize then pcall(frame.SetMinResize, frame, WIN_MIN_W, WIN_MIN_H) end
     if frame.SetMaxResize then pcall(frame.SetMaxResize, frame, WIN_MAX_W, WIN_MAX_H) end
 end
-Panel(frame, TC.black, 0.98, 1, 1, TC.line, 0)
-
--- header band (nightTop) + violet brand line
-local headerBg = frame:CreateTexture(nil, "BACKGROUND")
-headerBg:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -1)
-headerBg:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -1)
-headerBg:SetHeight(62)
-headerBg:SetColorTexture(TC.nightTop[1], TC.nightTop[2], TC.nightTop[3], 1)
-local brandLine = frame:CreateTexture(nil, "ARTWORK")
-brandLine:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -1)
-brandLine:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -1)
-brandLine:SetHeight(2)
-brandLine:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 1)
+-- Wuber glass tablet chrome: soft shadow, dark bezel, rounded night-glass gradient
+-- (mix look: 22% see-through), top sheen and rim light, all from Wuber's own art.
+local WIN_RADIUS, WIN_BEZEL, WIN_OUT = 26, 3, 16
+if HAS_WUBER_ART then
+    local sh = MakeNine(frame, "shadow", 30, 0.5, "BACKGROUND", -8, WIN_OUT)
+    if sh then PainNine(sh, { 0, 0, 0 }, 0.62) end
+end
+local bez = MakeNine(frame, "rounded", WIN_RADIUS, 0.25, "BACKGROUND", -7)
+if bez then PainNine(bez, { 7/255, 6/255, 13/255 }, 1) end
+local glass9 = MakeNine(frame, "rounded", WIN_RADIUS - WIN_BEZEL, 0.25, "BACKGROUND", -5, -WIN_BEZEL)
+if glass9 then PaintNineGradient(glass9, { 35/255, 28/255, 61/255 }, 0.80, { 11/255, 11/255, 22/255 }, 0.88) end
+local sheen = frame:CreateTexture(nil, "BACKGROUND", nil, -4)
+sheen:SetPoint("TOPLEFT", frame, "TOPLEFT", 22, -6)
+sheen:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -22, -6)
+sheen:SetHeight(110)
+do
+    sheen:SetTexture("Interface\\Buttons\\WHITE8X8")
+    local ok = false
+    if type(CreateColor) == "function" and sheen.SetGradient then
+        ok = pcall(function()
+            sheen:SetGradient("VERTICAL", CreateColor(1, 1, 1, 0), CreateColor(0.9, 0.85, 1, 0.075))
+        end)
+    end
+    if not ok then sheen:SetColorTexture(1, 1, 1, 0.035) end
+end
+if HAS_WUBER_ART then
+    local rim = MakeNine(frame, "rounded_edge", WIN_RADIUS, 0.25, "ARTWORK", 2)
+    if rim then PainNine(rim, { 1, 1, 1 }, 0.18) end
+end
 frame:Hide()
 if _G.UISpecialFrames then tinsert(UISpecialFrames, "WuberAbuseWindow") end
 
-local title = FS(frame, "OVERLAY", FONT_TITLE)
-title:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -6)
-title:SetText("Wuber Abuse")
-title:SetTextColor(C(TC.white))
-local titleDot = FS(frame, "OVERLAY", FONT_TITLE)
-titleDot:SetPoint("LEFT", title, "RIGHT", 6, 0)
-titleDot:SetText("|cffA974F5\226\151\143|r")
-local titleTag = FS(frame, "OVERLAY", FONT_TINY)
-titleTag:SetPoint("LEFT", titleDot, "RIGHT", 8, -1)
-titleTag:SetText("|cffABA5C9TABLET|r")
-local versionLbl = FS(frame, "OVERLAY", FONT_TINY)
-versionLbl:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -48, -14)
-versionLbl:SetJustifyH("RIGHT")
-versionLbl:SetText("|cffABA5C9WUBER COMPANION|r   |cff6F6990v" .. WA.Version .. "|r")
+-- safe frame level helper (some older clients/mocks don't expose GetFrameLevel)
+local frameLv = 0
+if type(frame.GetFrameLevel) == "function" then
+    local ok, lv = pcall(frame.GetFrameLevel, frame)
+    if ok and type(lv) == "number" then frameLv = lv end
+end
+local function SetLv(f, n)
+    if type(f.SetFrameLevel) == "function" then pcall(f.SetFrameLevel, f, frameLv + n) end
+end
 
-local closeB = CreateFrame("Button", nil, frame)
-closeB:SetSize(26, 26)
-closeB:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -10)
-StyleButton(closeB, false)
-closeB.fs:SetText("x")
-ApplyFont(closeB.fs, FONT_HEADING)
-closeB:SetScript("OnClick", function() frame:Hide() end)
-local function reclose() closeB:ClearAllPoints(); closeB:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -10) end
-reclose()
+-- tablet status bar: clock + brand (left), Dynamic Island (centre), signal + battery (right)
+local topBar = CreateFrame("Frame", nil, frame)
+topBar:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -5)
+topBar:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -18, -5)
+topBar:SetHeight(20)
+SetLv(topBar, 2)
+topBar:EnableMouse(false)
+
+local clockLbl = FS(topBar, "OVERLAY", FONT_SMALL)
+clockLbl:SetPoint("LEFT", topBar, "LEFT", 4, 0)
+clockLbl:SetTextColor(C(TC.white))
+clockLbl:SetText(date("%H:%M"))
+
+local title = FS(topBar, "OVERLAY", FONT_HEADING)
+title:SetPoint("LEFT", clockLbl, "RIGHT", 12, 0)
+title:SetText("|cffA974F5\226\151\143|r  Wuber Abuse")
+title:SetTextColor(C(TC.white))
+local versionLbl = FS(topBar, "OVERLAY", FONT_TINY)
+versionLbl:SetPoint("LEFT", title, "RIGHT", 7, -1)
+versionLbl:SetTextColor(C(TC.off))
+versionLbl:SetText("v" .. WA.Version .. "  TABLET")
+
+-- Dynamic Island pill showing the active tab
+local island = CreateFrame("Frame", nil, topBar)
+island:SetSize(124, 18)
+island:SetPoint("CENTER", topBar, "CENTER", 0, 0)
+Panel(island, TC.black, 0.94, 1, 1, { 0, 0, 0 }, 9)
+local islandDot = island:CreateTexture(nil, "OVERLAY")
+if HAS_WUBER_ART then
+    islandDot:SetTexture(NINE_PATH .. "circle")
+    islandDot:SetVertexColor(TC.accent[1], TC.accent[2], TC.accent[3], 1)
+else
+    islandDot:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 1)
+end
+islandDot:SetSize(5, 5)
+islandDot:SetPoint("LEFT", island, "LEFT", 12, 0)
+local islandTxt = FS(island, "OVERLAY", FONT_TINY)
+islandTxt:SetPoint("LEFT", islandDot, "RIGHT", 6, 0)
+islandTxt:SetTextColor(C(TC.muted))
+islandTxt:SetText("GENERAL")
+
+-- right ear: signal bars + battery (Wuber art)
+local right = CreateFrame("Frame", nil, topBar)
+right:SetSize(60, 16)
+right:SetPoint("RIGHT", topBar, "RIGHT", -4, 0)
+
+local sigBtn = CreateFrame("Button", nil, right)
+sigBtn:SetSize(18, 11)
+sigBtn:SetPoint("LEFT", right, "LEFT", 0, 0)
+local sigDim = sigBtn:CreateTexture(nil, "ARTWORK")
+local sigLit = sigBtn:CreateTexture(nil, "OVERLAY")
+if HAS_WUBER_ART then
+    sigDim:SetTexture(NINE_PATH .. "signal")
+    sigLit:SetTexture(NINE_PATH .. "signal")
+    sigDim:SetAllPoints(sigBtn)
+    sigLit:SetPoint("TOPLEFT", sigBtn, "TOPLEFT", 0, 0)
+    sigLit:SetPoint("BOTTOMLEFT", sigBtn, "BOTTOMLEFT", 0, 0)
+    sigDim:SetVertexColor(1, 1, 1, 0.28)
+else
+    for i = 1, 4 do
+        local b = sigBtn:CreateTexture(nil, "ARTWORK")
+        b:SetColorTexture(1, 1, 1, 0.28)
+        b:SetSize(3, 3 + i * 2)
+        b:SetPoint("BOTTOMLEFT", sigBtn, "BOTTOMLEFT", (i - 1) * 5, 0)
+    end
+end
+local function UpdateSignal()
+    local up = WuberLoaded()
+    local bars = up and 4 or 2
+    local col = up and TC.green or TC.amber
+    if HAS_WUBER_ART then
+        sigLit:SetWidth(18 * bars / 4)
+        sigLit:SetTexCoord(0, bars / 4, 0, 1)
+        sigLit:SetVertexColor(col[1], col[2], col[3], 1)
+    end
+end
+UpdateSignal()
+Tip(sigBtn, "Wuber signal", "4 bars = Wuber connected. 2 amber bars = Wuber not loaded.")
+
+local battBtn = CreateFrame("Button", nil, right)
+battBtn:SetSize(26, 12)
+battBtn:SetPoint("LEFT", sigBtn, "RIGHT", 6, 0)
+if HAS_WUBER_ART then
+    local battOut = battBtn:CreateTexture(nil, "ARTWORK")
+    battOut:SetTexture(NINE_PATH .. "icons")
+    battOut:SetTexCoord(274/512, 338/512, 446/512, 478/512)
+    battOut:SetAllPoints(battBtn)
+    battOut:SetVertexColor(1, 1, 1, 0.55)
+    local battFill = battBtn:CreateTexture(nil, "OVERLAY")
+    battFill:SetTexture(NINE_PATH .. "battery_fill")
+    battFill:SetPoint("TOPLEFT", battBtn, "TOPLEFT", 0, 0)
+    battFill:SetPoint("BOTTOMLEFT", battBtn, "BOTTOMLEFT", 0, 0)
+    battFill:SetWidth(26 * 0.72)
+    battFill:SetTexCoord(0, 0.72, 0, 1)
+    battFill:SetVertexColor(TC.white[1], TC.white[2], TC.white[3], 1)
+else
+    local battOut = battBtn:CreateTexture(nil, "ARTWORK")
+    battOut:SetColorTexture(1, 1, 1, 0.35)
+    battOut:SetAllPoints(battBtn)
+end
+Tip(battBtn, "Battery", "Tablet battery: 72% charge, matching Wuber's status bar.")
 
 -- resize grip: drag the lower-right corner
 local grip = CreateFrame("Button", nil, frame)
@@ -1839,6 +1965,28 @@ grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
 grip:SetScript("OnMouseUp", function() frame:StopMovingOrSizing() end)
 grip:SetScript("OnEnter", function(self) UI.ShowTip(self, "Resize window", "Drag to resize Wuber Abuse. The layout adapts to the new size and is saved per profile.") end)
 grip:SetScript("OnLeave", function() UI.HideTip() end)
+
+-- home indicator (tablet close): tap the bottom pill to hide the window
+local homeBtn = CreateFrame("Button", nil, frame)
+homeBtn:SetSize(170, 18)
+homeBtn:SetPoint("BOTTOM", frame, "BOTTOM", 0, 2)
+SetLv(homeBtn, 3)
+local homePill = CreateFrame("Frame", nil, homeBtn)
+homePill:SetSize(112, 4)
+homePill:SetPoint("CENTER", homeBtn, "CENTER", 0, 0)
+Panel(homePill, { 1, 1, 1 }, 0.72, 1, 1, { 1, 1, 1 }, 2)
+homeBtn:SetScript("OnClick", function() frame:Hide() end)
+homeBtn:SetScript("OnEnter", function(self)
+    Panel(homePill, { 1, 1, 1 }, 1, 1, 1, { 1, 1, 1 }, 2)
+    UI.ShowTip(self, "Close", "Hide Wuber Abuse. The minimap W or /wab opens it again.")
+end)
+homeBtn:SetScript("OnLeave", function()
+    Panel(homePill, { 1, 1, 1 }, 0.72, 1, 1, { 1, 1, 1 }, 2)
+    UI.HideTip()
+end)
+
+local tabRule = frame:CreateTexture(nil, "ARTWORK")
+tabRule:SetColorTexture(TC.line[1], TC.line[2], TC.line[3], 0.45)
 
 -- slim Wuber scrollbar helpers (shared by grids + the Wuber recording list)
 local function ScrollMax(sf)
@@ -1915,6 +2063,7 @@ local function ShowTab(name)
         if b.SetActive then b:SetActive(n == name) end
     end
     if pages[name] then pages[name]:Show() end
+    if islandTxt then islandTxt:SetText(string.upper(name)) end
     if UI.Layout then UI.Layout() end
     if name == "Crew" and WA.Crew and WA.Crew.Refresh then
         WA.Crew.lastRefresh = 0
@@ -1934,7 +2083,7 @@ end
 
 local function NewPage(name)
     local p = CreateFrame("Frame", nil, frame)
-    p:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -68)
+    p:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -62)
     p:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, 30)
     p:Hide()
     pages[name] = p
@@ -4678,8 +4827,8 @@ function UI.Layout()
         local b = tabBtns[name]
         if b then
             b:ClearAllPoints()
-            b:SetPoint("TOPLEFT", frame, "TOPLEFT", startX + (i - 1) * (tabW + TAB_GAP), -36)
-            b:SetSize(tabW, 24)
+            b:SetPoint("TOPLEFT", frame, "TOPLEFT", startX + (i - 1) * (tabW + TAB_GAP), -31)
+            b:SetSize(tabW, 25)
             if b.fs then
                 if b.fs.SetWordWrap then b.fs:SetWordWrap(false) end
                 b.fs:SetText(name)
@@ -4687,8 +4836,14 @@ function UI.Layout()
         end
     end
 
+    if tabRule then
+        tabRule:ClearAllPoints()
+        tabRule:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -58)
+        tabRule:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -18, -58)
+        tabRule:SetHeight(1)
+    end
     local pw = math.max(100, w - 24)
-    local ph = math.max(100, h - 68 - 30)
+    local ph = math.max(100, h - 62 - 30)
     for _, p in pairs(pages) do
         if p.layout then p.layout(pw, ph) end
     end
@@ -4714,7 +4869,7 @@ local bar = CreateFrame("Frame", nil, frame, "BackdropTemplate")
 bar:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 10, 4)
 bar:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -28, 4)
 bar:SetHeight(22)
-Panel(bar, TC.panel, 0.96, 1, 1, TC.line)
+Panel(bar, TC.panel, 0.80, 1, 1, TC.line)
 local statusText = FS(bar, "OVERLAY", FONT_SMALL)
 statusText:SetPoint("LEFT", bar, "LEFT", 8, 0)
 statusText:SetPoint("RIGHT", bar, "RIGHT", -8, 0)
@@ -4724,12 +4879,14 @@ statusText:SetText("WuberAbuse ready")
 function UI.Refresh()
     if not frame:IsShown() then return end
     if not WA.db then return end
+    if clockLbl then clockLbl:SetText(date("%H:%M")) end
+    UpdateSignal()
     if UI.RefreshGeneral then UI.RefreshGeneral() end
     if UI.RefreshInvite  then UI.RefreshInvite()  end
     if UI.RefreshSpot    then UI.RefreshSpot()    end
     if UI.RefreshWuber   then UI.RefreshWuber()   end
     statusText:SetFormattedText(
-        "WA %s | Wuber: %s | hooked: %d | queue: %d | /sec: %.1f | bumps: %d | #1: %d",
+        "WA %s | Wuber %s | hook %d | q %d | %.1f/s | bumps %d | #1 %d",
         WA.db.enabled and "|cff33E07AON|r" or "|cffFF5C7AOFF|r",
         H.detected and "yes" or "no", H.Count(), #Inv.queue, Inv.PerSecond(),
         Spot.bumps, Spot.forced)
