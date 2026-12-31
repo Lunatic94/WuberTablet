@@ -75,9 +75,11 @@ counter** — the `N verified summons` Wuber shows when you hover a rider (drive
   prints the leaderboard and recent verified sales, `/wt trades <driver>` his last 20.
 - **Persistence** — last 40 logged sales per driver and last 1000 global sales in
   `WuberTabletDB.track` (14-day retention). Old guessed sales were cleared once by schema 3.
-- **Verified tab (v1.6.0)** — every verified summon as its own row: **When** (timestamp the
+- **Verified tab (v1.6.0/1.6.1)** — every verified summon as its own row: **When** (timestamp the
   counter increase was sampled, ~5s accuracy), **Driver**, **Customer**, **Place**, **Fare**,
-  **Gold**, **#** (driver's verified count after that sale). Sortable on every column. Customer
+  **Gold**, **1h** (verified summons that same driver completed in the last 60 minutes — click
+  to sort by who is busiest right now), **#** (driver's verified count after that sale).
+  Sortable on every column. Customer
   nickname is filled for **your own** driver queue (Wuber shows rider names only to the driver);
   other drivers show `-` because Wuber's beacon only broadcasts the lifetime count, never rider
   names. `/wt verified` opens the tab, `/wt verifiedprint` prints recent rows.
@@ -281,9 +283,11 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 
 ### Verified
 - **VERIFIED SUMMONS** grid (fits tablet height, sortable on every column): When, Driver,
-  Customer, Place, Fare, Gold, # (verified count after the sale). One row per increase of a
-  driver's Wuber verified-summon counter (the tooltip's `N verified summons`). Top line shows
-  total logged, today's rows/gold, all-time gold and driver count.
+  Customer, Place, Fare, Gold, 1h (same driver's verified summons in the last 60 minutes,
+  sortable to rank the busiest summoners right now), # (verified count after the sale). One row
+  per increase of a driver's Wuber verified-summon counter (the tooltip's `N verified
+  summons`). Top line shows total logged, last 1h, today's rows/gold, all-time gold and driver
+  count.
 - Customer nickname is known only for your own driver sales; Wuber never broadcasts other
   drivers' customers, so those rows show `-`. Timestamp is when the counter increase was
   sampled (every ~5s).

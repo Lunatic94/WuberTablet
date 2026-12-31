@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.6.0"
+WA.Name, WA.Version = ADDON_NAME, "1.6.1"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -5385,6 +5385,7 @@ do
         { key = "place",    label = "Place",    w = 136, tip = "Location / destination the driver was offering when this verified summon was counted." },
         { key = "fare",     label = "Fare",     w = 68,  tip = "Fare seen at the moment of the verified summon." },
         { key = "gold",     label = "Gold",     w = 82,  tip = "Gold earned from this verified summon (free / guild-house rides = 0)." },
+        { key = "sum1h",    label = "1h",       w = 44,  tip = "1h = verified summons this same driver completed in the last 60 minutes. Click to sort so the busiest summoners right now come first." },
         { key = "rank",     label = "#",        w = 42,  tip = "Driver's verified-summon count after this sale (the 'N verified summons' from Wuber's tooltip)." },
     } }
 
@@ -5394,7 +5395,10 @@ do
         local rows = {}
         local totalGold, totalSales, todayN, todayGold = 0, 0, 0, 0
         local dayKey = date("%Y%m%d", time())
+        local nowE = time()
+        local hourCut = nowE - 3600
         local seenDriver = {}
+        local lastHour = {}
         local list = tr and type(tr.trades) == "table" and tr.trades or {}
         for i = 1, #list do
             local e = list[i]
@@ -5402,18 +5406,21 @@ do
                 local at = tonumber(e.at) or 0
                 local gold = tonumber(e.copper or e.price) or 0
                 local name = e.name or e.driver or "?"
+                local lk = strlower(name)
+                if at >= hourCut and at <= nowE + 60 then lastHour[lk] = (lastHour[lk] or 0) + 1 end
                 rows[#rows + 1] = {
                     at = at, driver = name, customer = e.customer,
                     place = e.place or e.to or "?",
                     fare = tonumber(e.price) or gold, gold = gold,
-                    rank = tonumber(e.rank),
+                    rank = tonumber(e.rank), lk = lk,
                 }
                 totalSales = totalSales + 1
                 totalGold = totalGold + gold
                 if date("%Y%m%d", at) == dayKey then todayN = todayN + 1; todayGold = todayGold + gold end
-                seenDriver[strlower(name)] = true
+                seenDriver[lk] = true
             end
         end
+        for i = 1, #rows do rows[i].sum1h = lastHour[rows[i].lk] or 0 end
         local sortKey, asc = V.sort, V.asc
         table.sort(rows, function(a, b)
             local va, vb
@@ -5422,17 +5429,23 @@ do
             elseif sortKey == "place" then va, vb = strlower(a.place or ""), strlower(b.place or "")
             elseif sortKey == "fare" then va, vb = a.fare or 0, b.fare or 0
             elseif sortKey == "gold" then va, vb = a.gold or 0, b.gold or 0
+            elseif sortKey == "sum1h" then va, vb = a.sum1h or 0, b.sum1h or 0
             elseif sortKey == "rank" then va, vb = a.rank or 0, b.rank or 0
             else va, vb = a.at or 0, b.at or 0 end
-            if va == vb then return (a.at or 0) > (b.at or 0) end
+            if va == vb then
+                if sortKey == "sum1h" then return strlower(a.driver or "") < strlower(b.driver or "") end
+                return (a.at or 0) > (b.at or 0)
+            end
             if asc then return va < vb end
             return va > vb
         end)
         V.rows = rows
         local driversN = 0
         for _ in pairs(seenDriver) do driversN = driversN + 1 end
+        local h1 = 0
+        for _, n in pairs(lastHour) do h1 = h1 + n end
         V.last = { sales = totalSales, gold = totalGold, drivers = driversN,
-                   todayN = todayN, todayGold = todayGold }
+                   todayN = todayN, todayGold = todayGold, hour1 = h1 }
     end
 
     do
@@ -5492,7 +5505,8 @@ do
                 row.fs[4]:SetText(e.place or "?")
                 row.fs[5]:SetText(fmtCoin(e.fare or 0))
                 row.fs[6]:SetText((e.gold or 0) > 0 and fmtCoin(e.gold) or "-")
-                row.fs[7]:SetText(e.rank and tostring(e.rank) or "-")
+                row.fs[7]:SetText(tostring(e.sum1h or 0))
+                row.fs[8]:SetText(e.rank and tostring(e.rank) or "-")
                 row:Show()
                 used = i
             end
@@ -5500,8 +5514,8 @@ do
             V.grid.child:SetHeight(Max(1, used * GRID_ROW_H))
             local L = V.last or {}
             V.top.fs:SetFormattedText(
-                "Verified summons logged: |cffF9C53E%d|r | today: |cff33E07A%d|r (%s) | all-time gold: %s | drivers: %d",
-                L.sales or 0, L.todayN or 0, fmtCoin(L.todayGold or 0), fmtCoin(L.gold or 0), L.drivers or 0)
+                "Verified summons logged: |cffF9C53E%d|r | last 1h: |cffA974F5%d|r | today: |cff33E07A%d|r (%s) | all-time gold: %s | drivers: %d",
+                L.sales or 0, L.hour1 or 0, L.todayN or 0, fmtCoin(L.todayGold or 0), fmtCoin(L.gold or 0), L.drivers or 0)
             V.info.fs:SetFormattedText("showing %d verified summon row(s), sorted by %s", #V.rows, V.sort)
         end
 
@@ -5513,9 +5527,9 @@ do
                 L.sales or 0, L.todayN or 0, fmtCoin(L.todayGold or 0), fmtCoin(L.gold or 0), L.drivers or 0))
             for i = 1, Min(20, #V.rows) do
                 local e = V.rows[i]
-                WA.Print(string.format("  %s  %-14s  %-14s  %-18s  %s  (#%s)",
+                WA.Print(string.format("  %s  %-14s  %-14s  %-18s  %s  1h:%d  (#%s)",
                     date("%d %b %H:%M:%S", e.at or time()), e.driver or "?", e.customer or "-",
-                    e.place or "?", fmtCoin(e.gold or 0), tostring(e.rank or "-")))
+                    e.place or "?", fmtCoin(e.gold or 0), e.sum1h or 0, tostring(e.rank or "-")))
             end
             if #V.rows == 0 then WA.Print("  no verified summons logged yet - leave the client online while Wuber runs") end
         end
