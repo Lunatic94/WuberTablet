@@ -1,0 +1,4806 @@
+--[[======================================================================
+ |  WUBER ABUSE -- single file build
+ |  Abuse 1: rate-limited bulk invites + auto-accept (no popup)
+ |  Abuse 2: your Wuber summon spot forced to index #1 of every list
+ |  Abuse 3: keep-alive "bump" re-fires add/update/sync so spot is freshest
+ |  Abuse 4: record + replay any Wuber call N times / looped
+ |  Slash  : /wab   /wuberabuse   /wb
+ ======================================================================]]
+
+local ADDON_NAME = "WuberAbuse"
+_G[ADDON_NAME]   = _G[ADDON_NAME] or {}
+local WA         = _G[ADDON_NAME]
+
+---------------------------------------------------------------- locals
+local tinsert, tremove = table.insert, table.remove
+local floor, ceil      = math.floor, math.ceil
+local Min = function(a, b) return a < b and a or b end
+local Max = function(a, b) return a > b and a or b end
+local unpack = (_G.table and _G.table.unpack) or _G.unpack
+
+-- Classic Era / retail global aliases (re-created if the client dropped them)
+strlower      = _G.strlower      or string.lower
+strupper      = _G.strupper      or string.upper
+strsub        = _G.strsub        or string.sub
+strfind       = _G.strfind       or string.find
+gsub          = _G.gsub          or string.gsub
+gmatch        = _G.gmatch        or string.gmatch
+tinsert       = _G.tinsert       or table.insert
+tremove       = _G.tremove       or table.remove
+
+WA.Name, WA.Version = ADDON_NAME, "1.5.0"
+WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
+WA.LogMax = 300
+WA.UIRefresh = false
+WA.Session = { invites = 0, errors = 0, bumps = 0, replays = 0, forced = 0 }
+
+-------------------------------------------------------------- event frame
+WA.EventFrame = CreateFrame("Frame")
+WA.EventFrame:SetScript("OnEvent", function(_, event, ...)
+    if event == "ADDON_LOADED" then
+        local who = ...
+        if who == ADDON_NAME then
+            WA.Bootstrap()
+        elseif type(who) == "string" and strlower(who) == "wuber" then
+            WA.After(0.2, function() if WA.Hook then WA.Hook.Scan() end end)
+        end
+    elseif event == "PLAYER_LOGIN" then
+        WA._pinfo = nil
+        if WA.Ready and WA.InitDB then WA.InitDB() end
+        WA.After(0.5, function() if WA.Hook then WA.Hook.Scan() end end)
+    end
+    WA.Fire(event, ...)
+end)
+WA.EventFrame:RegisterEvent("ADDON_LOADED")
+WA.EventFrame:RegisterEvent("PLAYER_LOGIN")
+
+----------------------------------------------------------------- output
+function WA.Dump(v, depth, limit)
+    if type(v) ~= "table" then
+        if type(v) == "string" and #v > 48 then return '"' .. v:sub(1, 48) .. '..."' end
+        return tostring(v)
+    end
+    depth, limit = depth or 0, limit or 6
+    if depth >= 3 then return "{...}" end
+    local out, i = {}, 0
+    for k, val in pairs(v) do
+        i = i + 1
+        if i > limit then out[#out + 1] = "..."; break end
+        out[#out + 1] = tostring(k) .. "=" .. WA.Dump(val, depth + 1, limit)
+    end
+    return "{" .. table.concat(out, ", ") .. "}"
+end
+
+function WA.Print(...)
+    local parts = {}
+    for i = 1, select("#", ...) do
+        local v = select(i, ...)
+        parts[i] = (type(v) == "table") and WA.Dump(v) or tostring(v)
+    end
+    print("|cffF9C53EWuberAbuse|r|cff6F6990:|r " .. table.concat(parts, " "))
+end
+
+function WA.LogAdd(msg)
+    local L = WA.Log
+    tinsert(L, string.format("|cff6F6990%s|r %s", date("%H:%M:%S"), tostring(msg)))
+    while #L > WA.LogMax do tremove(L, 1) end
+    WA.UIRefresh = true
+end
+
+---------------------------------------------------------------- helpers
+function WA.Call(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local res = { pcall(fn, ...) }
+    if not tremove(res, 1) then
+        WA.Session.errors = WA.Session.errors + 1
+        WA.LogAdd("|cffFF5C7Aerr|r " .. tostring(res[1]))
+        return nil
+    end
+    return unpack(res)
+end
+
+function WA.Try(list, ...)
+    if type(list) ~= "table" then return nil end
+    for i = 1, #list do
+        if type(list[i]) == "function" then
+            local res = { pcall(list[i], ...) }
+            if res[1] then return unpack(res, 2) end
+        end
+    end
+    return nil
+end
+
+function WA.Copy(src)
+    if type(src) ~= "table" then return src end
+    local dst = {}
+    for k, v in pairs(src) do dst[k] = WA.Copy(v) end
+    return dst
+end
+
+function WA.Merge(dst, defaults)
+    if type(dst) ~= "table" or type(defaults) ~= "table" then return dst end
+    for k, v in pairs(defaults) do
+        if dst[k] == nil then
+            dst[k] = (type(v) == "table") and WA.Copy(v) or v
+        elseif type(v) == "table" and type(dst[k]) == "table" then
+            WA.Merge(dst[k], v)
+        end
+    end
+    return dst
+end
+
+function WA.IsLoaded(name)
+    if C_AddOns and C_AddOns.IsAddOnLoaded then return C_AddOns.IsAddOnLoaded(name) end
+    if _G.IsAddOnLoaded then return _G.IsAddOnLoaded(name) end
+    return _G[name] ~= nil
+end
+
+function WA.After(sec, fn)
+    if C_Timer and C_Timer.After then return C_Timer.After(sec, fn) end
+    local f, acc = CreateFrame("Frame"), 0
+    f:SetScript("OnUpdate", function(_, e)
+        acc = acc + e
+        if acc >= sec then f:SetScript("OnUpdate", nil); f:Hide(); fn() end
+    end)
+    tinsert(WA.Tickers, f)
+end
+
+function WA.Every(sec, fn)
+    sec = Max(sec or 0.05, 0.01)
+    if C_Timer and C_Timer.NewTicker then
+        local h = C_Timer.NewTicker(sec, fn)
+        return function() if h then h:Cancel() end end
+    end
+    local f, acc = CreateFrame("Frame"), 0
+    f:SetScript("OnUpdate", function(_, e)
+        acc = acc + e
+        while acc >= sec do acc = acc - sec; fn() end
+    end)
+    tinsert(WA.Tickers, f)
+    return function() f:SetScript("OnUpdate", nil) end
+end
+
+----------------------------------------------------------------- player
+function WA.PlayerInfo()
+    if WA._pinfo then return WA._pinfo end
+    local name, realm = UnitName("player")
+    if not name or name == "" then return nil end
+    local nrealm = realm or ""
+    if _G.GetNormalizedRealmName then
+        local ok, nr = pcall(_G.GetNormalizedRealmName)
+        if ok and nr and nr ~= "" then nrealm = nr end
+    end
+    WA._pinfo = { name = name, realm = nrealm,
+                  full = (nrealm ~= "") and (name .. "-" .. nrealm) or name,
+                  key  = strlower(name .. "-" .. nrealm) }
+    return WA._pinfo
+end
+
+function WA.ProfileKey()
+    local p = WA.PlayerInfo()
+    return p and p.key or "unknown"
+end
+
+------------------------------------------------------------------- bus
+function WA.On(event, fn)
+    WA.Bus[event] = WA.Bus[event] or {}
+    tinsert(WA.Bus[event], fn)
+end
+
+function WA.Fire(event, ...)
+    local subs = WA.Bus[event]
+    if not subs then return end
+    for i = 1, #subs do WA.Call(subs[i], ...) end
+end
+
+function WA.Register(mod)
+    mod.name = mod.name or ("mod#" .. (#WA.Modules + 1))
+    WA.Modules[mod.name] = mod
+    if mod.events then
+        for _, ev in ipairs(mod.events) do WA.EventFrame:RegisterEvent(ev) end
+    end
+    return mod
+end
+
+--=======================================================================
+--  CONFIG
+--=======================================================================
+local DEFAULTS = {
+    enabled = true,
+
+    invite = {
+        enabled       = true,
+        rate          = 8,
+        burst         = 4,
+        tick          = 0.10,
+        maxMembers    = 0,
+        autoAccept    = true,
+        autoRaid      = false,
+        dedupe        = true,
+        logChat       = false,
+        whisperFilter = "",
+        sources       = { whisper = true, party = true, lfg = true,
+                          wuber = true, friends = false, guild = false },
+    },
+
+    spot = {
+        enabled       = true,
+        forceFirst    = true,
+        autoSelect    = true,
+        bump          = 2.0,
+        priorityValue = 999999,
+        ownerKeys = { "owner", "ownerName", "player", "playerName", "summoner",
+                      "summonerName", "caster", "creator", "author", "name", "nick", "unit", "char" },
+        nameKeys  = { "name", "fullName", "playerName", "ownerName", "summonerName", "unit" },
+        prioKeys  = { "priority", "weight", "score", "value", "rank", "sort", "order", "rating" },
+        refreshLabels = "refresh|update|sync|ping|keepalive|keep|touch|add|create|upsert|save|register|set",
+        selectLabels  = "select|use|join|goto|go|enter|accept|confirm|teleport|tp|travel|start|cast",
+    },
+
+    hook = {
+        enabled   = false,   -- OFF by default: wrapping Wuber functions taints its secure buttons
+        wrapLabels = "refresh|update|sync|add|create|upsert|save|register|sorted|sort|list|openfor|demand|summary|full|heard|now|select|use|join|goto|go|enter|accept|confirm|teleport|travel|start|cast",
+        log       = true,
+        storeArgs = true,
+        depth     = 2,
+        postSort  = true,
+        maxCalls  = 600,
+        prefixes  = { "wuber", "wb" },
+        skip      = "db,DB,config,Config,cfg,media,Media,texture,textures,icons,colors,fonts,sounds,defaults,Defaults,api,API",
+    },
+
+    play = { delay = 0.05, count = 5, loop = false },
+    ui   = { minimap = true, w = 1040, h = 720 },
+}
+
+local function BuildSkipSet()
+    WA._skip = {}
+    for w in gmatch(tostring(WA.db.hook.skip), "[^,]+") do
+        local t = gsub(gsub(w, "^%s+", ""), "%s+$", "")
+        if t ~= "" then WA._skip[t] = true end
+    end
+end
+
+-- the UI is created at file load (before SavedVariables exist and before WA.Bootstrap runs),
+-- so give the widgets a default table to read; WA.InitDB swaps in the real profile later
+WA.db = WA.Merge({}, WA.Copy(DEFAULTS))
+
+function WA.InitDB()
+    WuberAbuseDB     = WuberAbuseDB     or {}
+    WuberAbuseCharDB = WuberAbuseCharDB or {}
+    WuberAbuseDB.profiles = WuberAbuseDB.profiles or {}
+
+    local key  = WA.ProfileKey()
+    local prof = WuberAbuseDB.profiles[key]
+    if not prof then
+        prof = WuberAbuseDB.profiles.unknown
+        if not prof then prof = WA.Copy(DEFAULTS) end
+        WuberAbuseDB.profiles[key] = prof
+    end
+
+    WA.accountDB = WuberAbuseDB
+    WA.charDB    = WuberAbuseCharDB
+    WA.db        = WA.Merge(prof, WA.Copy(DEFAULTS))
+    -- schema 2: function hooks default OFF (wrapping Wuber functions taints its secure buttons)
+    if (tonumber(WuberAbuseDB.schema) or 1) < 2 then
+        WA.db.hook.enabled = false
+    end
+    if (tonumber(WuberAbuseDB.schema) or 1) < 3 then
+        WuberAbuseDB.schema = 3
+    end
+    if (tonumber(WuberAbuseDB.schema) or 1) < 4 then
+        WuberAbuseDB.schema = 4
+    end
+    -- schema 5: force function hooks OFF once for everyone. Wrapped Wuber functions
+    -- taint Wuber's own channel/secure code: chat channel joins stop working and the
+    -- client throws taint errors (TextStatusBar secret compare, wrap frame, ...).
+    if (tonumber(WuberAbuseDB.schema) or 1) < 5 then
+        WA.db.hook.enabled = false
+        WuberAbuseDB.schema = 5
+    end
+    WA._profileKey = key
+    BuildSkipSet()
+    return WA.db
+end
+
+function WA.ResetProfile()
+    WuberAbuseDB.profiles[WA.ProfileKey()] = nil
+    WA._pinfo = nil
+    WA.InitDB()
+    if WA.UI and WA.UI.ApplySavedSize then pcall(WA.UI.ApplySavedSize) end
+    WA.Print("profile reset.")
+end
+
+--=======================================================================
+--  WUBER DISCOVERY + HOOKING
+--=======================================================================
+local H = {
+    detected  = false,
+    ns        = {},
+    funcs     = {},
+    calls     = {},
+    done      = setmetatable({}, { __mode = "k" }),
+    recording = false,
+    seq       = {},
+}
+WA.Hook = H
+
+local function SkipName(s)
+    s = tostring(s)
+    if WA._skip and WA._skip[s] then return true end
+    return strlower(s):find("wuberabuse", 1, true) ~= nil
+end
+
+local function IsPrefix(name)
+    local l = strlower(tostring(name))
+    for _, p in ipairs(WA.db.hook.prefixes or { "wuber", "wb" }) do
+        if l:find(p, 1, true) == 1 then return true end
+    end
+    return false
+end
+
+-- names we never replace: anything that configures frames, secure buttons, macros or attributes
+local DANGER_WORDS = { "secure", "button", "macro", "attribute", "frame", "script", "click",
+                       "binding", "key", "popup", "chat", "tooltip", "minimap", "tab",
+                       "listen", "unregister", "fire", "play", "sound", "init", "load", "dump", "print" }
+
+local function Hookable(name)
+    local l = strlower(tostring(name))
+    for _, w in ipairs(DANGER_WORDS) do
+        if l:find(w, 1, true) then return false end
+    end
+    local pats = (WA.db and WA.db.hook and WA.db.hook.wrapLabels) or ""
+    if pats == "" then return true end
+    for p in gmatch(pats, "[^|]+") do
+        if l:find(strlower(p), 1, true) then return true end
+    end
+    return false
+end
+
+local function MakeWrapper(label, fn)
+    -- a plain closure, never a metatable table (tables leak into C code and taint frames)
+    return function(...)
+        if not WA.db.hook.enabled then return fn(...) end
+
+        local rec = H.funcs[label]
+        if rec then
+            rec.count = (rec.count or 0) + 1
+            rec.last  = GetTime()
+        end
+
+        local n = select("#", ...)
+        local store = nil
+        if n > 0 and WA.db.hook.storeArgs then
+            if n > 10 then
+                store = {}
+                for i = 1, 10 do store[i] = select(i, ...) end
+            else
+                store = { ... }
+            end
+            if rec then rec.args = store end
+        end
+
+        if H.recording then
+            H.seq[#H.seq + 1] = { label = label, args = store or { ... } }
+            while #H.seq > 250 do tremove(H.seq, 1) end
+        end
+
+        if WA.db.hook.log then
+            H.calls[#H.calls + 1] = { label = label, t = GetTime() }
+            while #H.calls > WA.db.hook.maxCalls do tremove(H.calls, 1) end
+            WA.UIRefresh = true
+        end
+
+        local res = { pcall(fn, ...) }
+        if not tremove(res, 1) then
+            WA.Session.errors = WA.Session.errors + 1
+            WA.LogAdd("|cffFF5C7Ahook|r " .. label .. ": " .. tostring(res[1]))
+            return
+        end
+
+        if WA.db.hook.postSort and WA.Spot then
+            for i = 1, n do
+                local v = select(i, ...)
+                if type(v) == "table" then WA.Spot.ProcessReturn(v) end
+            end
+        end
+        return unpack(res)
+    end
+end
+
+function H.WrapTable(tbl, prefix, depth)
+    if type(tbl) ~= "table" or H.done[tbl] then return end
+    H.done[tbl] = true
+    local ok = pcall(function()
+        for k, v in next, tbl do
+            local key = tostring(k)
+            if not SkipName(key) then
+                if type(v) == "function" then
+                    if Hookable(key) then
+                        local label = prefix .. "." .. key
+                        if not H.funcs[label] then
+                            H.funcs[label] = { fn = v, count = 0 }
+                        end
+                        H.funcs[label].wrapper = H.funcs[label].wrapper or MakeWrapper(label, v)
+                        tbl[k] = H.funcs[label].wrapper
+                    end
+                elseif type(v) == "table" and depth > 0 then
+                    H.WrapTable(v, prefix .. "." .. key, depth - 1)
+                end
+            end
+        end
+        local mt = getmetatable(tbl)
+        if mt and type(mt.__index) == "table" and depth > 0 then
+            H.WrapTable(mt.__index, prefix .. "(meta)", depth - 1)
+        end
+    end)
+    if not ok then WA.LogAdd("|cffFF5C7Awrap err|r " .. prefix) end
+end
+
+function H.Count()
+    local n = 0
+    for _ in pairs(H.funcs) do n = n + 1 end
+    return n
+end
+
+function H.NamespaceList()
+    local out = {}
+    for name in pairs(H.ns) do out[#out + 1] = name end
+    table.sort(out)
+    return out
+end
+
+function H.Scan()
+    if not WA.db then return end
+    H.detected = WA.IsLoaded("Wuber")
+    if not WA.db.hook.enabled then
+        WA.LogAdd("scan: hooks are OFF (enable them on the General tab)")
+        return
+    end
+    local found = {}
+    for name, val in pairs(_G) do
+        if type(val) == "table" and IsPrefix(name) and not SkipName(name) then
+            found[#found + 1] = name
+        end
+    end
+    for _, name in ipairs(found) do
+        if not H.ns[name] then
+            H.ns[name] = true
+            H.WrapTable(_G[name], name, WA.db.hook.depth)
+            WA.LogAdd("|cff33E07Ahooking|r " .. name)
+        end
+    end
+    H.detected = (#found > 0) or WA.IsLoaded("Wuber")
+    WA.LogAdd(string.format("scan: namespaces=%d hooked=%d wuber=%s",
+        #found, H.Count(), H.detected and "YES" or "NO"))
+end
+
+function H.Top(n)
+    local list = {}
+    for label, rec in pairs(H.funcs) do
+        list[#list + 1] = { label = label, count = rec.count or 0, last = rec.last }
+    end
+    table.sort(list, function(a, b)
+        if a.count ~= b.count then return a.count > b.count end
+        return a.label < b.label
+    end)
+    n = Min(n or 20, #list)
+    local out = {}
+    for i = 1, n do out[i] = list[i] end
+    return out
+end
+
+function H.Call(label)
+    local rec = H.funcs[label]
+    if rec and rec.wrapper then WA.Call(rec.wrapper, unpack(rec.args or {})) end
+end
+
+function H.Replay(label, times, delay)
+    local rec = H.funcs[label]
+    if not rec then WA.Print("no hooked function:", label) return end
+    times, delay = times or 1, delay or 0.05
+    local i = 0
+    local function step()
+        if i >= times then return end
+        i = i + 1
+        WA.Session.replays = WA.Session.replays + 1
+        WA.Call(rec.wrapper, unpack(rec.args or {}))
+        WA.After(delay, step)
+    end
+    WA.Print("replay", label, "x" .. times, "every", delay .. "s")
+    step()
+end
+
+function H.Playback(count, delay, loop)
+    if #H.seq == 0 then WA.Print("nothing recorded yet -- /wab record") return end
+    local seq, i = WA.Copy(H.seq), 0
+    local function step()
+        if count and i >= count then
+            if not loop then WA.Print("playback done") return end
+            i = 0
+        end
+        i = i + 1
+        local c = seq[((i - 1) % #seq) + 1]
+        local rec = c and H.funcs[c.label]
+        if rec then
+            WA.Session.replays = WA.Session.replays + 1
+            WA.Call(rec.wrapper, unpack(c.args or {}))
+        end
+        WA.After(delay or 0.05, step)
+    end
+    WA.Print("playback:", #seq, "calls x", count or "inf", "delay", delay or 0.05,
+              loop and "(LOOP)" or "")
+    step()
+end
+
+function H.CollectNames(tbl, depth, out)
+    depth, out = depth or 0, out or {}
+    if type(tbl) ~= "table" or depth > 3 or #out > 400 then return out end
+    for k, v in pairs(tbl) do
+        if not SkipName(tostring(k)) then
+            if type(v) == "string" then
+                if v:match("^[%a][%a'%-%.]{1,23}$") then out[#out + 1] = v end
+            elseif type(v) == "table" then
+                H.CollectNames(v, depth + 1, out)
+            end
+        end
+    end
+    return out
+end
+
+function H.Probe()
+    local ns = H.NamespaceList()
+    WA.Print("namespaces: " .. (#ns > 0 and table.concat(ns, ", ") or "NONE FOUND"))
+    for _, e in ipairs(H.Top(30)) do
+        WA.Print(string.format("  %-55s %d", e.label, e.count))
+    end
+end
+
+WA.Register({
+    name   = "Hook",
+    events = { "ADDON_LOADED", "PLAYER_LOGIN" },
+    Init   = function() WA.After(1.0, H.Scan) end,
+})
+
+--=======================================================================
+--  FAST INVITE ENGINE
+--=======================================================================
+local Inv = { queue = {}, stamps = {}, seen = {}, sent = 0, fns = nil }
+WA.Invite = Inv
+
+local function GroupSize()
+    if GetNumGroupMembers then return GetNumGroupMembers() or 0 end
+    return 0
+end
+
+function Inv.Add(name)
+    if type(name) ~= "string" then return end
+    name = gsub(gsub(name, "^%s+", ""), "%s+$", "")
+    if #name < 2 or #name > 30 then return end
+    if not name:match("^[%a]") then return end
+    local key = strlower(gsub(name, "[- %s%.]", ""))
+    if WA.db.invite.dedupe and Inv.seen[key] then return end
+    Inv.seen[key] = true
+    Inv.queue[#Inv.queue + 1] = name
+end
+
+function Inv.Send(name)
+    if not Inv.fns then
+        Inv.fns = {
+            function(n) if C_PartyInfo and C_PartyInfo.InviteUnit then return C_PartyInfo.InviteUnit(n) end end,
+            function(n) if C_PartyInfo and C_PartyInfo.InviteByName then return C_PartyInfo.InviteByName(n) end end,
+            function(n) if C_LFGList  and C_LFGList.InviteMemberByName then return C_LFGList.InviteMemberByName(n) end end,
+            function(n) if _G.InviteUnit then return _G.InviteUnit(n) end end,
+        }
+    end
+    return WA.Try(Inv.fns, name)
+end
+
+function Inv.Allow()
+    local now, s = GetTime(), Inv.stamps
+    while #s > 0 and now - s[1] > 1 do tremove(s, 1) end
+    return #s < (WA.db.invite.rate or 8)
+end
+
+function Inv.PerSecond()
+    local now, c = GetTime(), 0
+    for i = 1, #Inv.stamps do if now - Inv.stamps[i] <= 1 then c = c + 1 end end
+    return c
+end
+
+function Inv.Flush()
+    local cfg = WA.db.invite
+    if not WA.db.enabled or not cfg.enabled or #Inv.queue == 0 then return end
+    if cfg.maxMembers > 0 and GroupSize() >= cfg.maxMembers then return end
+    if cfg.autoRaid and _G.IsInGroup and IsInGroup() and _G.IsInRaid and not IsInRaid() then
+        WA.Try({ function() C_PartyInfo.ConvertToRaid() end })
+    end
+    local guard = 0
+    while Inv.Allow() and #Inv.queue > 0 and guard < (cfg.burst or 4) do
+        local name = tremove(Inv.queue, 1)
+        Inv.Send(name)
+        Inv.stamps[#Inv.stamps + 1] = GetTime()
+        Inv.sent = Inv.sent + 1
+        WA.Session.invites = WA.Session.invites + 1
+        guard = guard + 1
+        if cfg.logChat then WA.LogAdd("|cff33E07Ainvite|r " .. name) end
+    end
+end
+
+Inv.collect = {}
+
+function Inv.Rescan(announce)
+    local before = #Inv.queue
+    for src, on in pairs(WA.db.invite.sources or {}) do
+        if on and Inv.collect[src] then Inv.collect[src]() end
+    end
+    if announce then
+        WA.Print("queued", #Inv.queue - before, "new names | queue:", #Inv.queue)
+    end
+end
+
+function Inv.collect.party()
+    if not _G.IsInGroup or not IsInGroup() then return end
+    local isRaid = _G.IsInRaid and IsInRaid()
+    for i = 1, GroupSize() do
+        local unit = isRaid and ("raid" .. i) or ("party" .. i)
+        local name = UnitName(unit)
+        if name then
+            local realm = ""
+            if _G.GetUnitEffectiveRealmName then
+                local ok, r = pcall(_G.GetUnitEffectiveRealmName, unit)
+                if ok and r then realm = r end
+            end
+            Inv.Add((realm ~= nil and realm ~= "" and realm ~= "0") and (name .. "-" .. realm) or name)
+        end
+    end
+end
+
+function Inv.collect.friends()
+    local list = WA.Try({
+        function() if C_FriendList and C_FriendList.GetFriends then return C_FriendList.GetFriends() end end,
+        function() if GetFriendList then return GetFriendList() end end,
+    })
+    if type(list) ~= "table" then return end
+    for i = 1, #list do
+        local e = list[i]
+        local name = (type(e) == "table") and (e.name or e.fullName or e.characterName) or e
+        if type(name) == "string" then Inv.Add(name) end
+    end
+end
+
+function Inv.collect.guild()
+    WA.Try({ function() if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end end })
+    if not GetNumGuildMembers then return end
+    for i = 1, (GetNumGuildMembers() or 0) do
+        local info = GetGuildRosterInfo and GetGuildRosterInfo(i)
+        if type(info) == "string" then Inv.Add(info)
+        elseif type(info) == "table" and type(info.name) == "string" then Inv.Add(info.name) end
+    end
+end
+
+function Inv.collect.lfg()
+    local ids = WA.Try({
+        function() if C_LFGList and C_LFGList.GetSearchResults then return C_LFGList.GetSearchResults() end end })
+    if type(ids) ~= "table" then return end
+    for _, id in ipairs(ids) do
+        local info = WA.Try({ function()
+            if C_LFGList and C_LFGList.GetSearchResultInfo then return C_LFGList.GetSearchResultInfo(id) end end })
+        if type(info) == "table" then
+            if type(info.name) == "string" then Inv.Add(info.name) end
+            if type(info.memberNames) == "table" then
+                for _, m in ipairs(info.memberNames) do Inv.Add(m) end
+            end
+        end
+    end
+end
+
+function Inv.collect.wuber()
+    for _, ns in ipairs(H.NamespaceList()) do
+        for _, n in ipairs(H.CollectNames(_G[ns], 0)) do Inv.Add(n) end
+    end
+end
+
+local function ParseNames(text)
+    if not text then return end
+    local f = WA.db.invite.whisperFilter
+    if f and f ~= "" then
+        local ok = pcall(function() return text:match(f) end)
+        if not ok or not text:match(f) then return end
+    end
+    for w in gmatch(text, "[%a][%a'%-%.]{1,23}") do Inv.Add(w) end
+end
+
+WA.Register({
+    name   = "Invite",
+    events = { "PARTY_INVITE_REQUEST", "CHAT_MSG_WHISPER", "CHAT_MSG_WHISPER_INFORM" },
+    Init = function(self)
+        WA.On("PARTY_INVITE_REQUEST", function(...)
+            if not WA.db.invite.autoAccept then return end
+            local who = nil
+            for i = 1, select("#", ...) do
+                local v = select(i, ...)
+                if type(v) == "string" and v:match("^[%a]") then who = v; break end
+            end
+            WA.Try({
+                function() if C_PartyInfo and C_PartyInfo.ConfirmInviteReceived then return C_PartyInfo.ConfirmInviteReceived() end end,
+                function() if _G.AcceptGroupInvite then return _G.AcceptGroupInvite() end end,
+            })
+            WA.LogAdd("auto-accept: |cff33E07A" .. tostring(who) .. "|r")
+        end)
+        WA.On("CHAT_MSG_WHISPER",        function(_, t, s) ParseNames(t); if s then Inv.Add(s) end end)
+        WA.On("CHAT_MSG_WHISPER_INFORM", function(_, t, d) ParseNames(t); if d then Inv.Add(d) end end)
+        self.ticker = WA.Every(math.max(WA.db.invite.tick, 0.02), function() Inv.Flush() end)
+    end,
+})
+
+--=======================================================================
+--  ALWAYS #1 SUMMON SPOT
+--=======================================================================
+local Spot = { bumps = 0, forced = 0 }
+WA.Spot = Spot
+
+local function Norm(s)
+    if type(s) ~= "string" then return nil end
+    return strlower(gsub(s, "[- %s%.]", ""))
+end
+
+function Spot.IsOwner(v)
+    local me = WA.PlayerInfo()
+    if not me or type(v) ~= "string" then return false end
+    local n = Norm(v)
+    return n == Norm(me.name) or n == Norm(me.full) or n == Norm(me.key)
+end
+
+function Spot.FindOwner(entry, keys)
+    if type(entry) ~= "table" then return nil end
+    for _, k in ipairs(keys or WA.db.spot.ownerKeys) do
+        local v = entry[k]
+        if Spot.IsOwner(v) then return k, v end
+        if type(v) == "table" then
+            for _, nk in ipairs(WA.db.spot.nameKeys) do
+                if Spot.IsOwner(v[nk]) then return k, v end
+            end
+        end
+    end
+    return nil
+end
+
+local function SetPriority(entry, cfg)
+    for _, k in ipairs(cfg.prioKeys) do
+        local cur = entry[k]
+        if cur == nil or type(cur) == "number" then entry[k] = cfg.priorityValue end
+    end
+end
+
+local function MoveToFirst(t, idx)
+    local n = #t
+    if idx == 1 or idx > n then return false end
+    local item = t[idx]
+    for i = idx, n - 1 do t[i] = t[i + 1] end
+    t[n] = item
+    return true
+end
+
+function Spot.ProcessEntryTable(t, cfg, depth)
+    if type(t) ~= "table" or depth > 3 then return end
+    local ownerIdx
+    for i = 1, #t do
+        local e = t[i]
+        if type(e) == "table" then
+            if Spot.FindOwner(e, cfg.ownerKeys) then
+                ownerIdx = i
+                SetPriority(e, cfg)
+            end
+        elseif Spot.IsOwner(e) then
+            ownerIdx = i
+        end
+    end
+    if ownerIdx and MoveToFirst(t, ownerIdx) then
+        Spot.forced = Spot.forced + 1
+        WA.Session.forced = WA.Session.forced + 1
+    end
+    for i = 1, Min(#t, 40) do
+        local v = t[i]
+        if type(v) == "table" then Spot.ProcessEntryTable(v, cfg, depth + 1) end
+    end
+end
+
+function Spot.ProcessReturn(v)
+    if type(v) ~= "table" or not WA.db.spot.forceFirst then return end
+    Spot.ProcessEntryTable(v, WA.db.spot, 1)
+end
+
+function Spot.BumpNow()
+    if not WA.db.spot.enabled then return 0 end
+    local pat = WA.db.spot.refreshLabels or ""
+    local n = 0
+    for label, rec in pairs(H.funcs) do
+        if rec.args and rec.wrapper and label:match(pat) then
+            WA.Call(rec.wrapper, unpack(rec.args))
+            n = n + 1
+        end
+    end
+    Spot.bumps = Spot.bumps + n
+    WA.Session.bumps = WA.Session.bumps + n
+    return n
+end
+
+function Spot.SelectNow()
+    if not WA.db.spot.autoSelect then return 0 end
+    local pat = WA.db.spot.selectLabels or ""
+    local n = 0
+    for label, rec in pairs(H.funcs) do
+        if rec.args and rec.wrapper and label:match(pat) then
+            WA.Call(rec.wrapper, unpack(rec.args))
+            n = n + 1
+        end
+    end
+    return n
+end
+
+function Spot.Now()
+    local b, s = Spot.BumpNow(), Spot.SelectNow()
+    WA.Print(string.format("ABUSE NOW: bumped %d | selected %d | forced #1 on %d lists",
+        b, s, Spot.forced))
+end
+
+function Spot.Detect()
+    local hits = 0
+    local function walk(t, path, depth)
+        if type(t) ~= "table" or depth > 4 then return end
+        for k, v in pairs(t) do
+            if Spot.IsOwner(k) then
+                WA.Print("|cff33E07Aowner key|r: " .. path .. "." .. tostring(k)); hits = hits + 1
+            elseif Spot.IsOwner(v) then
+                WA.Print("owner value at: " .. path .. "." .. tostring(k) .. " = " .. tostring(v)); hits = hits + 1
+            elseif type(v) == "table" then
+                walk(v, path .. "." .. tostring(k), depth + 1)
+            end
+        end
+    end
+    for _, ns in ipairs(H.NamespaceList()) do walk(_G[ns], ns, 0) end
+    WA.Print(hits > 0 and ("found " .. hits .. " references to you in Wuber")
+        or "nothing yet -- open your summon spot in Wuber, then /wab detect")
+end
+
+WA.Register({
+    name = "Spot",
+    Init = function()
+        WA.Every(math.max(WA.db.spot.bump, 0.25), function()
+            if WA.db.enabled and WA.db.spot.enabled then Spot.BumpNow() end
+        end)
+    end,
+})
+
+--=======================================================================
+--  UI
+--=======================================================================
+local UI = {}
+WA.UI = UI
+
+local F_NORM  = _G.GameFontNormal
+local F_SMALL = _G.GameFontHighlightSmall or _G.GameFontNormalSmall
+local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+
+--=======================================================================-
+--  THEME - cloned from Wuber's Theme/Tokens.lua (violet night + gold)
+--=======================================================================-
+local function hex(h, a)
+    return {
+        tonumber(h:sub(1, 2), 16) / 255,
+        tonumber(h:sub(3, 4), 16) / 255,
+        tonumber(h:sub(5, 6), 16) / 255,
+        a or 1,
+    }
+end
+local TC = {
+    black    = hex("0B0B16"), nightTop = hex("141228"), panel = hex("181630"),
+    card     = hex("211E3B"), hover    = hex("2A2748"), line  = hex("333154"),
+    raised   = hex("2A2748"), white    = hex("F2EEFF"), ink   = hex("1D1B31"),
+    muted    = hex("ABA5C9"), accent   = hex("A974F5"), glow  = hex("A974F5"),
+    magenta  = hex("A974F5"), teal     = hex("33E0CC"),
+    gold     = hex("F9C53E"), goldLight = hex("FFD866"), goldPress = hex("E0AE2E"),
+    goldDeep = hex("B1873F"), amber = hex("F9A23E"),
+    off      = hex("8B83AC"), offText  = hex("8F89AD"),
+    red      = hex("FF5C7A"), green = hex("33E07A"), helperGreen = hex("33E07A"),
+    shadow   = hex("000000", 0.6), violet = hex("6C4BD6"), deep = hex("2B1E55"),
+}
+local function C(c, a)
+    if type(c) == "string" then c = TC[c] end
+    c = c or TC.white
+    return c[1], c[2], c[3], a or c[4] or 1
+end
+local function Code(c, a)
+    local r, g, b = C(c, a)
+    return string.format("|cff%02x%02x%02x", floor(r * 255 + 0.5), floor(g * 255 + 0.5), floor(b * 255 + 0.5))
+end
+UI.Theme = { C = TC, Code = Code, Hex = hex }
+
+-- Fonts: Inter from Wuber's Media/fonts, same files Wuber registers. Blizzard font fallback when Wuber is absent.
+local FONT_DIR = "Interface\\AddOns\\Wuber\\Media\\fonts\\"
+local function WuberLoaded()
+    if type(_G.Wuber) == "table" then return true end
+    local ok, loaded = pcall(function()
+        if _G.C_AddOns and _G.C_AddOns.IsAddOnLoaded then return _G.C_AddOns.IsAddOnLoaded("Wuber") end
+        if _G.IsAddOnLoaded then return _G.IsAddOnLoaded("Wuber") end
+        return false
+    end)
+    return ok and loaded and true or false
+end
+local WUBER_PRESENT = WuberLoaded()
+local function MakeFont(name, file, size, flags, fallback)
+    if WUBER_PRESENT and type(CreateFont) == "function" then
+        local ok, obj = pcall(CreateFont, name, FONT_DIR .. file, size, flags or "")
+        if ok and type(obj) == "table" then return obj end
+        if ok and _G[name] then return _G[name] end
+    end
+    return fallback
+end
+local FONT_BODY    = MakeFont("WuberAbuseFontBody",   "Inter-Medium.ttf",  14, "", F_NORM)
+local FONT_SMALL   = MakeFont("WuberAbuseFontSmall",  "Inter-Regular.ttf", 12, "", F_SMALL)
+local FONT_BOLD    = MakeFont("WuberAbuseFontBold",   "Inter-Bold.ttf",    14, "", F_NORM)
+local FONT_TITLE   = MakeFont("WuberAbuseFontTitle",  "Inter-Bold.ttf",    22, "", _G.GameFontHighlight or F_NORM)
+local FONT_HEADING = MakeFont("WuberAbuseFontH",      "Inter-Bold.ttf",    17, "", FONT_BOLD)
+local FONT_TINY    = MakeFont("WuberAbuseFontTiny",   "Inter-Medium.ttf",  11, "", FONT_SMALL)
+UI.Fonts = { body = FONT_BODY, small = FONT_SMALL, bold = FONT_BOLD, title = FONT_TITLE, heading = FONT_HEADING, tiny = FONT_TINY }
+
+-- FontObject must be applied with SetFontObject; CreateFontString's 3rd arg is a template NAME (string)
+local function FS(parent, layer, font)
+    local fs = parent:CreateFontString(nil, layer or "OVERLAY")
+    if font and fs.SetFontObject then fs:SetFontObject(font) end
+    return fs
+end
+
+-- Wuber-style rounded surfaces: nine-slice of Wuber's own rounded.tga / rounded_edge.tga
+-- (exact same technique as Wuber's Theme.Tokens T.NineSlice), with a flat backdrop fallback
+-- when Wuber is not installed.
+local HAS_WUBER_ART = WUBER_PRESENT
+local NINE_PATH = "Interface\\AddOns\\Wuber\\Media\\"
+local NINE = {
+    TL = { 0, "c", 0, "c" }, T = { "c", "1-c", 0, "c" }, TR = { "1-c", 1, 0, "c" },
+    L  = { 0, "c", "c", "1-c" }, M = { "c", "1-c", "c", "1-c" }, R = { "1-c", 1, "c", "1-c" },
+    BL = { 0, "c", "1-c", 1 }, B = { "c", "1-c", "1-c", 1 }, BR = { "1-c", 1, "1-c", 1 },
+}
+local function MakeNine(frame, file, px, c, layer, sub)
+    local parts = {}
+    for k, tc in pairs(NINE) do
+        local ok, t = pcall(frame.CreateTexture, frame, nil, layer, nil, sub)
+        if not ok or not t then return nil end
+        local a, b, d, e = tc[1], tc[2], tc[3], tc[4]
+        a = a == "c" and c or a == "1-c" and 1 - c or a
+        b = b == "c" and c or b == "1-c" and 1 - c or b
+        d = d == "c" and c or d == "1-c" and 1 - c or d
+        e = e == "c" and c or e == "1-c" and 1 - c or e
+        t:SetTexture(NINE_PATH .. file)
+        t:SetTexCoord(a, b, d, e)
+        parts[k] = t
+    end
+    parts.TL:SetSize(px, px); parts.TL:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0)
+    parts.TR:SetSize(px, px); parts.TR:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, 0)
+    parts.BL:SetSize(px, px); parts.BL:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 0, 0)
+    parts.BR:SetSize(px, px); parts.BR:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, 0)
+    parts.T:SetPoint("TOPLEFT", parts.TL, "TOPRIGHT"); parts.T:SetPoint("BOTTOMRIGHT", parts.TR, "BOTTOMLEFT")
+    parts.B:SetPoint("TOPLEFT", parts.BL, "TOPRIGHT"); parts.B:SetPoint("BOTTOMRIGHT", parts.BR, "BOTTOMLEFT")
+    parts.L:SetPoint("TOPLEFT", parts.TL, "BOTTOMLEFT"); parts.L:SetPoint("BOTTOMRIGHT", parts.BL, "TOPRIGHT")
+    parts.R:SetPoint("TOPLEFT", parts.TR, "BOTTOMLEFT"); parts.R:SetPoint("BOTTOMRIGHT", parts.BR, "TOPRIGHT")
+    parts.M:SetPoint("TOPLEFT", parts.TL, "BOTTOMRIGHT"); parts.M:SetPoint("BOTTOMRIGHT", parts.BR, "TOPLEFT")
+    return parts
+end
+
+local function PainNine(parts, c, alpha)
+    for _, t in pairs(parts) do t:SetVertexColor(c[1], c[2], c[3], alpha or c[4] or 1) end
+end
+
+-- Panel(f, fillColor, alpha, _, _, borderColor, radius): rounded Wuber card.
+-- radius 0 forces the flat 1px backdrop (used by the main window, which draws its own header).
+local function Panel(f, r, g, b, a, border, radius)
+    local cr, cg, cb, ca, bc
+    if type(r) == "table" then
+        cr, cg, cb, ca = r[1], r[2], r[3], g or r[4] or 1
+        bc = border or TC.line
+    else
+        cr, cg, cb, ca = r or 0.094, g or 0.086, b or 0.188, a or 1
+        bc = border or TC.line
+    end
+    if type(bc) == "string" then bc = TC[bc] end
+    local rad = radius == nil and 10 or radius
+    if HAS_WUBER_ART and rad and rad > 0 then
+        local s = f._wuRound
+        if type(s) ~= "table" then s = nil end
+        if not s then
+            local h = tonumber(f.GetHeight and f:GetHeight()) or 24
+            local px = math.max(2, math.min(rad, floor(h / 2)))
+            local fill = MakeNine(f, "rounded", px, 0.25, "BACKGROUND", -2)
+            local line = MakeNine(f, "rounded_edge", px, 0.25, "BORDER", 1)
+            if fill and line then s = { fill = fill, line = line }; f._wuRound = s end
+        end
+        if s then
+            PainNine(s.fill, { cr, cg, cb }, ca)
+            PainNine(s.line, bc)
+            return
+        end
+    end
+    if not f.SetBackdrop and _G.BackdropTemplateMixin and _G.Mixin then
+        local ok = pcall(_G.Mixin, f, _G.BackdropTemplateMixin)
+        if not ok then return end
+    end
+    if not f.SetBackdrop then return end
+    f:SetBackdrop({
+        bgFile   = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Buttons\\WHITE8X8",
+        edgeSize = 1,
+    })
+    f:SetBackdropColor(cr, cg, cb, ca)
+    f:SetBackdropBorderColor(bc[1], bc[2], bc[3], bc[4] or 1)
+end
+
+--================================ Tooltips (Wuber glass style)
+local TIP_BACKDROP = {
+    bgFile   = "Interface\\Buttons\\WHITE8X8",
+    edgeFile = "Interface\\Buttons\\WHITE8X8",
+    edgeSize = 1,
+    insets   = { left = 8, right = 8, top = 8, bottom = 8 },
+}
+function UI.SkinTooltip()
+    if not (GameTooltip and GameTooltip.SetBackdrop) then return end
+    pcall(GameTooltip.SetBackdrop, GameTooltip, TIP_BACKDROP)
+    pcall(GameTooltip.SetBackdropColor, GameTooltip, TC.panel[1], TC.panel[2], TC.panel[3], 0.98)
+    pcall(GameTooltip.SetBackdropBorderColor, GameTooltip, TC.accent[1], TC.accent[2], TC.accent[3], 0.85)
+    if type(GameTooltip.SetMinimumWidth) == "function" then pcall(GameTooltip.SetMinimumWidth, GameTooltip, 180) end
+end
+
+function UI.ShowTip(owner, title, lines)
+    if not (GameTooltip and GameTooltip.SetOwner) then return end
+    if not UI._tipSkinned then UI._tipSkinned = true; UI.SkinTooltip() end
+    GameTooltip:SetOwner(owner, "ANCHOR_TOP")
+    if GameTooltip.ClearLines then GameTooltip:ClearLines() end
+    if GameTooltip.AddLine then
+        if title and tostring(title) ~= "" then
+            GameTooltip:AddLine(tostring(title), TC.white[1], TC.white[2], TC.white[3], true)
+        end
+        local function add(l)
+            if type(l) == "table" then
+                GameTooltip:AddLine(tostring(l[1] or ""), l[2] or TC.muted[1], l[3] or TC.muted[2], l[4] or TC.muted[3], true)
+            elseif l ~= nil and tostring(l) ~= "" then
+                GameTooltip:AddLine(tostring(l), TC.muted[1], TC.muted[2], TC.muted[3], true)
+            end
+        end
+        if type(lines) == "table" then
+            local plain = true
+            for i = 1, #lines do if type(lines[i]) == "table" then plain = false break end end
+            if plain then
+                for i = 1, #lines do
+                    local s = tostring(lines[i])
+                    for part in string.gmatch(s .. "\n", "(.-)\n") do add(part) end
+                end
+            else
+                for i = 1, #lines do add(lines[i]) end
+            end
+        elseif lines ~= nil then
+            for part in string.gmatch(tostring(lines) .. "\n", "(.-)\n") do add(part) end
+        end
+    end
+    GameTooltip:Show()
+end
+
+function UI.HideTip()
+    if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+end
+
+local function Tip(widget, title, lines)
+    if not widget or not widget.SetScript then return end
+    widget:SetScript("OnEnter", function(self) UI.ShowTip(self, title, lines) end)
+    widget:SetScript("OnLeave", function() UI.HideTip() end)
+    widget._tipTitle, widget._tipLines = title, lines
+end
+
+local function SplitList(v)
+    local t = {}
+    for w in gmatch(tostring(v or ""), "[^,]+") do
+        local s = gsub(gsub(w, "^%s+", ""), "%s+$", "")
+        if s ~= "" then tinsert(t, s) end
+    end
+    return t
+end
+
+--================================ Controls
+local function NewLabel(parent, text, r, g, b, font, small)
+    local f = CreateFrame("Frame", nil, parent)
+    f:SetHeight(small and 16 or 18); f:SetWidth(620)
+    local fs = FS(f, "OVERLAY", font or (small and FONT_SMALL or FONT_BODY))
+    fs:SetPoint("LEFT", f, "LEFT", 0, 0)
+    fs:SetPoint("RIGHT", f, "RIGHT", 0, 0)
+    fs:SetJustifyH("LEFT")
+    fs:SetText(text or "")
+    fs:SetTextColor(r or TC.white[1], g or TC.white[2], b or TC.white[3])
+    if text and text ~= "" then fs:SetJustifyV("MIDDLE") end
+    f.fs = fs
+    return f
+end
+
+local function StyleButton(b, primary)
+    Panel(b, primary and TC.gold or TC.card, primary and 1 or 1, primary and 1 or 1, primary and 1 or 1, primary and TC.goldPress or TC.line)
+    local fs = FS(b, "OVERLAY", FONT_SMALL)
+    fs:SetPoint("CENTER", b, "CENTER", 0, 0)
+    fs:SetJustifyH("CENTER")
+    fs:SetTextColor(C(primary and TC.ink or TC.white))
+    b.fs = fs
+    b._primary = primary
+    b._active = false
+    local function paint(self, hover, down)
+        if self._active then
+            Panel(self, TC.accent, 1, 1, 1, TC.glow or TC.accent)
+            self.fs:SetTextColor(C(TC.ink))
+        elseif self._primary then
+            local c = down and TC.goldPress or (hover and TC.goldLight or TC.gold)
+            Panel(self, c, 1, 1, 1, TC.goldPress)
+            self.fs:SetTextColor(C(TC.ink))
+        else
+            local c = down and TC.raised or (hover and TC.hover or TC.card)
+            Panel(self, c, 1, 1, 1, hover and TC.accent or TC.line)
+            self.fs:SetTextColor(C(hover and TC.white or TC.white, hover and 1 or 0.86))
+        end
+    end
+    b._paint = paint
+    b:SetScript("OnEnter", function(self) paint(self, true, false) end)
+    b:SetScript("OnLeave", function(self) paint(self, false, false) end)
+    b:SetScript("OnMouseDown", function(self) paint(self, true, true) end)
+    b:SetScript("OnMouseUp", function(self) paint(self, true, false) end)
+    b.SetText = function(self, txt) self.fs:SetText(txt or "") end
+    b.GetText = function(self) return self.fs:GetText() end
+    b.SetActive = function(self, on)
+        self._active = on and true or false
+        paint(self, false, false)
+    end
+    b.SetNormalFontObject = function(self, font) self.fs:SetFontObject(font) end
+    paint(b, false, false)
+end
+
+local function Button(parent, text, fn, w, h, primary, tipTitle, tipLines)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetSize(w or 120, h or 26)
+    StyleButton(b, primary)
+    b.fs:SetText(text or "")
+    b:SetScript("OnClick", function() fn() end)
+    if tipTitle then
+        b:SetScript("OnEnter", function(self) self._paint(self, true, false); UI.ShowTip(self, tipTitle, tipLines) end)
+        b:SetScript("OnLeave", function(self) self._paint(self, false, false); UI.HideTip() end)
+    end
+    return b
+end
+
+local function CheckBox(parent, text, get, set)
+    local cb = CreateFrame("Button", nil, parent)
+    cb:SetSize(20, 20)
+    cb:SetPoint("LEFT")
+    local box = CreateFrame("Frame", nil, cb, "BackdropTemplate")
+    box:SetSize(18, 18); box:SetPoint("LEFT", cb, "LEFT", 1, 0)
+    Panel(box, TC.card, 1, 1, 1, TC.line)
+    local tick = FS(box, "OVERLAY", FONT_BOLD)
+    tick:SetPoint("CENTER", box, "CENTER", 0, -1)
+    tick:SetText("")
+    tick:SetTextColor(C(TC.ink))
+    local fs = FS(cb, "OVERLAY", FONT_BODY)
+    fs:SetPoint("LEFT", cb, "RIGHT", 6, 0)
+    fs:SetText(text or "")
+    fs:SetTextColor(C(TC.white))
+    cb.fs = fs
+    local checked = false
+    local function paint(hover)
+        if checked then
+            Panel(box, TC.accent, 1, 1, 1, TC.gold)
+            tick:SetText("x")
+            tick:SetTextColor(C(TC.ink))
+        else
+            Panel(box, hover and TC.hover or TC.card, 1, 1, 1, hover and TC.accent or TC.line)
+            tick:SetText("")
+        end
+    end
+    cb.SetChecked = function(self, v) checked = v and true or false; paint(false) end
+    cb.GetChecked = function(self) return checked end
+    cb:SetChecked(get() and true or false)
+    cb:SetScript("OnClick", function(self)
+        local v = not checked
+        cb:SetChecked(v)
+        set(v)
+    end)
+    cb:SetScript("OnEnter", function(self) paint(true); fs:SetTextColor(C(TC.white)) end)
+    cb:SetScript("OnLeave", function(self) paint(false); fs:SetTextColor(C(TC.white)) end)
+    return cb
+end
+
+local function CheckBoxGrid(parent, labels, get, set)
+    local perRow = 3
+    local rows = ceil(#labels / perRow)
+    local rf = {}
+    local cbs = {}
+    for r = 1, rows do
+        rf[r] = CreateFrame("Frame", nil, parent)
+        rf[r]:SetHeight(24)
+        rf[r]:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, -(r - 1) * 24)
+        rf[r]:SetPoint("RIGHT", parent, "RIGHT", 0, 0)
+    end
+    for i, name in ipairs(labels) do
+        local r, col = floor((i - 1) / perRow) + 1, (i - 1) % perRow
+        local cb = CreateFrame("Button", nil, rf[r])
+        cb:SetSize(20, 20)
+        local box = CreateFrame("Frame", nil, cb, "BackdropTemplate")
+        box:SetSize(18, 18); box:SetPoint("LEFT", cb, "LEFT", 1, 0)
+        Panel(box, TC.card, 1, 1, 1, TC.line)
+        local tick = FS(box, "OVERLAY", FONT_BOLD)
+        tick:SetPoint("CENTER", box, "CENTER", 0, -1); tick:SetText("187")
+        tick:SetText("")
+        local fs = FS(cb, "OVERLAY", FONT_BODY)
+        fs:SetPoint("LEFT", cb, "RIGHT", 6, 0)
+        fs:SetText(name)
+        fs:SetTextColor(C(TC.white))
+        cb.fs = fs
+        local checked = false
+        local function paint(hover, down)
+            if checked then
+                Panel(box, TC.accent, 1, 1, 1, TC.gold); tick:SetText("x"); tick:SetTextColor(C(TC.ink))
+            else
+                Panel(box, hover and TC.hover or TC.card, 1, 1, 1, hover and TC.accent or TC.line); tick:SetText("")
+            end
+        end
+        cb.SetChecked = function(self, v) checked = v and true or false; paint(false) end
+        cb.GetChecked = function(self) return checked end
+        cb:SetChecked(get(name) and true or false)
+        cb:SetScript("OnClick", function(self)
+            local v = not checked
+            cb:SetChecked(v)
+            set(name, v)
+        end)
+        cb:SetScript("OnEnter", function() paint(true) end)
+        cb:SetScript("OnLeave", function() paint(false) end)
+        cbs[r] = cbs[r] or {}
+        cbs[r][col + 1] = cb
+    end
+    rf._reflow = function(w)
+        local colW = floor(w / perRow)
+        for r = 1, rows do
+            for c = 1, perRow do
+                local cb = cbs[r] and cbs[r][c]
+                if cb then
+                    cb:ClearAllPoints()
+                    cb:SetPoint("LEFT", rf[r], "LEFT", (c - 1) * colW, 0)
+                end
+            end
+        end
+    end
+    parent:SetHeight(rows * 24)
+    parent._reflow = rf._reflow
+    return parent
+end
+
+local function Slider(parent, text, minV, maxV, step, get, set, fmt, tipLines)
+    local f = CreateFrame("Frame", nil, parent)
+    f:SetHeight(46); f:SetWidth(620)
+    local lbl = FS(f, "OVERLAY", FONT_BODY)
+    lbl:SetPoint("TOPLEFT", f, "TOPLEFT", 0, -2); lbl:SetText(text or "")
+    lbl:SetTextColor(C(TC.white))
+    if tipLines then Tip(lbl, text, tipLines) end
+    local s = CreateFrame("Slider", nil, f)
+    s:SetSize(300, 18); s:SetPoint("TOPLEFT", lbl, "BOTTOMLEFT", 0, -7)
+    if s.SetOrientation then s:SetOrientation("HORIZONTAL") end
+    s:EnableMouse(true)
+    local track = CreateFrame("Frame", nil, s, "BackdropTemplate")
+    track:SetPoint("LEFT", s, "LEFT", 0, 0); track:SetPoint("RIGHT", s, "RIGHT", 0, 0)
+    track:SetHeight(6)
+    Panel(track, TC.card, 1, 1, 1, TC.line)
+    local fill = track:CreateTexture(nil, "ARTWORK")
+    fill:SetPoint("LEFT", track, "LEFT", 0, 0); fill:SetHeight(4)
+    fill:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 0.9)
+    local thumb = CreateFrame("Frame", nil, s, "BackdropTemplate")
+    thumb:SetSize(12, 18)
+    Panel(thumb, TC.gold, 1, 1, 1, TC.goldLight)
+    s:SetMinMaxValues(minV, maxV); s:SetValueStep(step); s:SetObeyStepOnDrag(true)
+    local vt = FS(f, "OVERLAY", FONT_SMALL)
+    vt:SetPoint("RIGHT", f, "RIGHT", -6, -25)
+    vt:SetWidth(90); vt:SetJustifyH("RIGHT")
+    vt:SetTextColor(C(TC.goldLight))
+    local function draw(v)
+        vt:SetText(fmt and fmt(v) or string.format("%.2f", v))
+        local sw = (tonumber(s:GetWidth()) or 300)
+        local range = maxV - minV
+        local frac = range > 0 and ((tonumber(v) or minV) - minV) / range or 0
+        if frac < 0 then frac = 0 elseif frac > 1 then frac = 1 end
+        local tw = math.max(1, floor((sw - 12) * frac) + 6)
+        fill:SetWidth(tw)
+        thumb:ClearAllPoints()
+        thumb:SetPoint("CENTER", s, "LEFT", 6 + frac * (sw - 12), 0)
+    end
+    s:SetScript("OnValueChanged", function(_, v) draw(v); set(v) end)
+    s.Refresh = function() s:SetValue(get()); draw(get()) end
+    s._draw = draw
+    s.Refresh()
+    f.slider = s
+    f._reflow = function(width)
+        local sw = math.max(140, math.min(400, width * 0.55))
+        s:SetWidth(sw)
+        draw(tonumber(s:GetValue()) or get())
+    end
+    f._tip = tipLines
+    return f
+end
+
+local function TextBox(parent, text, get, set, w, tipLines)
+    local f = CreateFrame("Frame", nil, parent)
+    f:SetHeight(48); f:SetWidth(620)
+    local lbl = FS(f, "OVERLAY", FONT_BODY)
+    lbl:SetPoint("TOPLEFT", f, "TOPLEFT", 0, -2); lbl:SetText(text or "")
+    lbl:SetTextColor(C(TC.white))
+    if tipLines then Tip(lbl, text, tipLines) end
+    local box = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    box:SetPoint("TOPLEFT", lbl, "BOTTOMLEFT", 0, -7); box:SetSize(w or 520, 24)
+    Panel(box, TC.card, 1, 1, 1, TC.line)
+    local eb = CreateFrame("EditBox", nil, box, "BackdropTemplate")
+    eb:SetPoint("LEFT", box, "LEFT", 8, 0); eb:SetPoint("RIGHT", box, "RIGHT", -8, 0); eb:SetHeight(20)
+    eb:SetAutoFocus(false)
+    if eb.SetFontObject then eb:SetFontObject(FONT_SMALL) end
+    eb:SetTextColor(C(TC.white))
+    eb:SetText(tostring(get() ~= nil and get() or ""))
+    eb:SetScript("OnEnterPressed", function(self)
+        set(self:GetText()); self:ClearFocus(); self:SetText(tostring(get()))
+    end)
+    eb:SetScript("OnEscapePressed", function(self) self:ClearFocus(); self:SetText(tostring(get())) end)
+    eb:SetScript("OnEditFocusGained", function() Panel(box, TC.card, 1, 1, 1, TC.accent) end)
+    eb:SetScript("OnEditFocusLost", function() Panel(box, TC.card, 1, 1, 1, TC.line) end)
+    f.box = eb; f.field = box
+    f._reflow = function(width) box:SetWidth(math.max(160, width - 80)) end
+    return f
+end
+
+local function Stack(parent, topOffset, xOffset)
+    local st = { last = nil, off = topOffset or -6, x = xOffset or 14, rows = {} }
+    function st.Add(h)
+        local f = CreateFrame("Frame", nil, parent)
+        f:SetHeight(h or 26); f:SetWidth(620)
+        if st.last then f:SetPoint("TOPLEFT", st.last, "BOTTOMLEFT", 0, -4)
+        else           f:SetPoint("TOPLEFT", parent, "TOPLEFT", st.x, st.off) end
+        st.last = f
+        st.rows[#st.rows + 1] = f
+        return f
+    end
+    function st:Resize(w)
+        for _, r in ipairs(self.rows) do
+            r:SetWidth(w)
+            if r._reflow then r._reflow(w) end
+        end
+        self.width = w
+    end
+    return st
+end
+
+--================================ Chart engine (TradingView-style area chart)
+local function niceCeil(v)
+    if v <= 0 then return 1 end
+    local e = floor(math.log(v) / math.log(10))
+    local p = 10 ^ e
+    local f = v / p
+    local n
+    if f <= 1 then n = 1 elseif f <= 2 then n = 2 elseif f <= 2.5 then n = 2.5
+    elseif f <= 5 then n = 5 else n = 10 end
+    return n * p
+end
+
+local function coinShort(c)
+    c = tonumber(c) or 0
+    if c >= 10000 then return string.format("%.1fg", c / 10000) end
+    if c >= 100 then return string.format("%ds", floor(c / 100 + 0.5)) end
+    return tostring(floor(c + 0.5)) .. "c"
+end
+
+local function axisFmt(v, mode)
+    if mode == "coin" then return coinShort(v)
+    elseif mode == "float" then
+        if v == floor(v) then return tostring(floor(v)) end
+        return string.format("%.1f", v)
+    end
+    return tostring(floor(v + 0.5))
+end
+
+local function MakeChart(parent, height, width, opts)
+    opts = opts or {}
+    local chart = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    chart:SetSize(width or 620, height or 140)
+    Panel(chart, TC.panel, 0.94, 1, 1, TC.line)
+
+    chart.opts = {
+        fmt  = opts.fmt or "int",
+        name = opts.name or "Value",
+        color = opts.color or TC.accent,
+    }
+    local ax = chart.opts.color
+    chart._color = { ax[1] or ax.r or 0.66, ax[2] or ax.g or 0.45, ax[3] or ax.b or 0.96 }
+
+    chart.data = {}
+    chart._pool = { grid = {}, ylbl = {}, xlbl = {}, fill = {}, seg = {}, dot = {}, hit = {} }
+
+    chart.legend = FS(chart, "OVERLAY", FONT_SMALL)
+    chart.legend:SetPoint("TOPLEFT", chart, "TOPLEFT", 12, -8)
+    chart.legend:SetTextColor(C(TC.white))
+    chart.legend:SetJustifyH("LEFT")
+
+    chart.valueLbl = FS(chart, "OVERLAY", FONT_SMALL)
+    chart.valueLbl:SetPoint("TOPRIGHT", chart, "TOPRIGHT", -12, -8)
+    chart.valueLbl:SetJustifyH("RIGHT")
+    chart.valueLbl:SetTextColor(C(TC.muted))
+
+    chart.emptyLbl = FS(chart, "OVERLAY", FONT_SMALL)
+    chart.emptyLbl:SetPoint("CENTER", chart, "CENTER", 0, 4)
+    chart.emptyLbl:SetTextColor(C(TC.off))
+    chart.emptyLbl:SetText("No data yet")
+    chart.emptyLbl:Hide()
+
+    chart.vline = chart:CreateTexture(nil, "OVERLAY")
+    chart.vline:SetColorTexture(TC.white[1], TC.white[2], TC.white[3], 0.28)
+    chart.vline:Hide()
+    chart.hline = chart:CreateTexture(nil, "OVERLAY")
+    chart.hline:SetColorTexture(TC.gold[1], TC.gold[2], TC.gold[3], 0.38)
+    chart.hline:Hide()
+    chart.hdot = chart:CreateTexture(nil, "OVERLAY")
+    chart.hdot:SetColorTexture(TC.white[1], TC.white[2], TC.white[3], 1)
+    chart.hdot:SetSize(7, 7)
+    chart.hdot:Hide()
+    chart.areaGlow = chart:CreateTexture(nil, "BACKGROUND")
+    chart.areaGlow:SetPoint("TOPLEFT", chart, "TOPLEFT", 0, 0)
+    chart.areaGlow:SetPoint("BOTTOMRIGHT", chart, "BOTTOMRIGHT", 0, 0)
+    chart.areaGlow:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 0.04)
+
+    chart:SetScript("OnHide", function() UI.HideTip() end)
+
+    local P = chart._pool
+    local function hideAll()
+        for _, list in pairs(P) do
+            for i = 1, #list do
+                local o = list[i]
+                if o and o.Hide then o:Hide() end
+            end
+        end
+    end
+    local function get(list, i, factory)
+        local o = list[i]
+        if not o then o = factory(); list[i] = o end
+        if o.Show then o:Show() end
+        return o
+    end
+
+    function chart:RestoreLegend()
+        local rows = self.data
+        local last = rows[#rows]
+        local cc = Code(self._color)
+        local txt = cc .. "\226\151\143|r  " .. (self.opts.name or "Value")
+        if last then
+            txt = txt .. "   " .. Code(TC.white) .. tostring(last.disp or axisFmt(tonumber(last.v) or 0, self.opts.fmt)) .. "|r"
+            if last.label then txt = txt .. "   " .. Code(TC.muted) .. tostring(last.label) .. "|r" end
+        end
+        self.legend:SetText(txt)
+        self.valueLbl:SetText(self.opts.name or "")
+    end
+
+    function chart:Draw()
+        local w = tonumber(self:GetWidth()) or 620
+        local h = tonumber(self:GetHeight()) or 140
+        if w < 40 then w = 620 end
+        if h < 30 then h = 140 end
+        hideAll()
+        self.vline:Hide(); self.hline:Hide(); self.hdot:Hide()
+        if not self:IsShown() and false then return end
+
+        local rows = self.data or {}
+        local n = #rows
+        local mode = self.opts.fmt or "int"
+        local cr, cg, cb = self._color[1], self._color[2], self._color[3]
+
+        local x0, x1 = 48, w - 14
+        local y0, y1 = 28, h - 24
+        if x1 - x0 < 40 then x0 = 8; x1 = w - 6 end
+        if y1 - y0 < 20 then y0 = 4; y1 = h - 4 end
+        local plotW, plotH = x1 - x0, y1 - y0
+
+        local maxV = 0
+        for i = 1, n do
+            local v = tonumber(rows[i].v) or 0
+            if v > maxV then maxV = v end
+        end
+        local topV
+        if maxV <= 0 then
+            topV = (mode == "int") and 4 or 1
+        elseif mode == "int" then
+            if maxV <= 4 then topV = 4 else topV = ceil(ceil(maxV * 1.1) / 4) * 4 end
+        else
+            topV = niceCeil(maxV * 1.08)
+            if topV <= 0 then topV = 1 end
+        end
+
+        -- Horizontal grid + y axis labels
+        for i = 0, 4 do
+            local frac = i / 4
+            local gy = y0 + plotH * frac
+            local line = get(P.grid, i + 1, function()
+                local t = self:CreateTexture(nil, "BACKGROUND"); return t
+            end)
+            line:ClearAllPoints()
+            line:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", x0, gy)
+            line:SetSize(plotW, 1)
+            local a = (i == 0) and 0.85 or 0.34
+            line:SetColorTexture(TC.line[1], TC.line[2], TC.line[3], a)
+
+            local lbl = get(P.ylbl, i + 1, function()
+                local f = FS(self, "OVERLAY", FONT_TINY)
+                f:SetWidth(x0 - 8); f:SetJustifyH("RIGHT"); f:SetHeight(14); return f
+            end)
+            lbl:ClearAllPoints()
+            lbl:SetPoint("RIGHT", self, "BOTTOMLEFT", x0 - 7, gy - 7)
+            lbl:SetText(axisFmt(topV * frac, mode))
+            lbl:SetTextColor(C(TC.off))
+        end
+
+        if n == 0 then
+            self.emptyLbl:SetText("No data yet")
+            self.emptyLbl:Show()
+            self:RestoreLegend()
+            return
+        end
+
+        local seen = false
+        for i = 1, n do if (tonumber(rows[i].v) or 0) > 0 then seen = true break end end
+        if not seen then
+            self.emptyLbl:SetText("No activity recorded in this period")
+            self.emptyLbl:Show()
+        else
+            self.emptyLbl:Hide()
+        end
+
+        local slotW = plotW / n
+        local pts = {}
+        for i = 1, n do
+            local v = tonumber(rows[i].v) or 0
+            local cx = x0 + (i - 0.5) * slotW
+            local vy = y0 + (v > 0 and math.max(1, v / topV) or 0) * plotH
+            pts[i] = { x = cx, y = vy, v = v }
+        end
+
+        -- Area fills (one gradient column per slot => smooth silhouette under the line)
+        local hasGrad = (type(CreateColor) == "function" and type(UIParent) ~= "nil")
+        for i = 1, n do
+            local p = pts[i]
+            if p.y > y0 then
+                local fill = get(P.fill, i, function()
+                    local t = self:CreateTexture(nil, "BACKGROUND"); return t
+                end)
+                fill:ClearAllPoints()
+                fill:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", x0 + (i - 1) * slotW, y0)
+                fill:SetSize(slotW + 0.6, p.y - y0)
+                local ok = false
+                if hasGrad and fill.SetGradient then
+                    ok = pcall(function()
+                        -- first colour is the bottom edge, second the top edge (line side stays strongest)
+                        fill:SetGradient("VERTICAL", CreateColor(cr, cg, cb, 0.02), CreateColor(cr, cg, cb, 0.38))
+                    end)
+                end
+                if not ok then fill:SetColorTexture(cr, cg, cb, 0.15) end
+            end
+        end
+
+        -- Line segments between points
+        for i = 1, n - 1 do
+            local a, b = pts[i], pts[i + 1]
+            if a.y > y0 or b.y > y0 then
+                local dx, dy = b.x - a.x, b.y - a.y
+                local len = math.sqrt(dx * dx + dy * dy)
+                if len > 0.1 then
+                    local seg = get(P.seg, i, function()
+                        local t = self:CreateTexture(nil, "ARTWORK"); return t
+                    end)
+                    seg:ClearAllPoints()
+                    seg:SetSize(len + 1, 2)
+                    seg:SetPoint("CENTER", self, "BOTTOMLEFT", (a.x + b.x) / 2, (a.y + b.y) / 2)
+                    seg:SetColorTexture(cr, cg, cb, 0.95)
+                    if seg.SetRotation then
+                        -- positive SetRotation is counter-clockwise in UI coordinates (y up)
+                        pcall(seg.SetRotation, seg, atan2(dy, dx))
+                    end
+                end
+            end
+        end
+
+        -- Point markers
+        for i = 1, n do
+            local p = pts[i]
+            if p.v > 0 then
+                local dot = get(P.dot, i, function()
+                    local t = self:CreateTexture(nil, "OVERLAY"); return t
+                end)
+                dot:ClearAllPoints()
+                dot:SetSize(5, 5)
+                dot:SetPoint("CENTER", self, "BOTTOMLEFT", p.x, p.y)
+                dot:SetColorTexture(TC.white[1], TC.white[2], TC.white[3], 0.95)
+            end
+        end
+
+        -- Vertical grid + x labels
+        local maxLabels = math.max(2, floor(plotW / 74))
+        local step = math.max(1, ceil(n / maxLabels))
+        local xi = 0
+        for i = 1, n do
+            if (i - 1) % step == 0 or i == n then
+                local p = pts[i]
+                local row = rows[i]
+                if i > 1 then
+                    xi = xi + 1
+                    local vline = get(P.grid, 5 + xi, function()
+                        local t = self:CreateTexture(nil, "BACKGROUND"); return t
+                    end)
+                    vline:ClearAllPoints()
+                    vline:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", p.x, y0)
+                    vline:SetSize(1, plotH)
+                    vline:SetColorTexture(TC.line[1], TC.line[2], TC.line[3], 0.24)
+                end
+                local lbl = get(P.xlbl, xi + 1, function()
+                    local f = FS(self, "OVERLAY", FONT_TINY)
+                    f:SetWidth(46); f:SetHeight(14); f:SetJustifyH("CENTER"); return f
+                end)
+                lbl:ClearAllPoints()
+                lbl:SetPoint("TOP", self, "BOTTOMLEFT", p.x, y0 - 5)
+                lbl:SetText(tostring(row.label or i))
+                lbl:SetTextColor(C(TC.off))
+                xi = xi + 1
+            end
+        end
+
+        -- Hover hit zones: crosshair + tooltip
+        for i = 1, n do
+            local p = pts[i]
+            local row = rows[i]
+            local hit = get(P.hit, i, function()
+                local f = CreateFrame("Frame", nil, self)
+                f:EnableMouse(true)
+                return f
+            end)
+            hit:ClearAllPoints()
+            hit:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", x0 + (i - 1) * slotW, y0)
+            hit:SetSize(math.max(1, slotW), plotH)
+            local disp = tostring(row.disp or axisFmt(p.v, mode))
+            local title = (self.opts.name or "Value") .. "  -  " .. tostring(row.label or "")
+            hit:SetScript("OnEnter", function(f)
+                self.vline:ClearAllPoints()
+                self.vline:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", p.x - 0.5, y0)
+                self.vline:SetSize(1, plotH); self.vline:Show()
+                if p.y > y0 then
+                    self.hline:ClearAllPoints()
+                    self.hline:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", x0, p.y - 0.5)
+                    self.hline:SetSize(plotW, 1); self.hline:Show()
+                    self.hdot:ClearAllPoints()
+                    self.hdot:SetPoint("CENTER", self, "BOTTOMLEFT", p.x, p.y); self.hdot:Show()
+                else
+                    self.hline:Hide(); self.hdot:Hide()
+                end
+                local cc = Code(self._color)
+                local txt = cc .. "\226\151\143|r  " .. (self.opts.name or "Value") .. "   " .. Code(TC.white) .. disp .. "|r"
+                if row.label then txt = txt .. "   " .. Code(TC.muted) .. tostring(row.label) .. "|r" end
+                self.legend:SetText(txt)
+                local body = row.tip
+                if body == nil then body = disp end
+                UI.ShowTip(f, tostring(row.tipTitle or title), body)
+            end)
+            hit:SetScript("OnLeave", function()
+                self.vline:Hide(); self.hline:Hide(); self.hdot:Hide()
+                self:RestoreLegend()
+                UI.HideTip()
+            end)
+        end
+        self._n = n
+        self:RestoreLegend()
+    end
+
+    function chart:SetData(rows, name, fmt)
+        self.data = rows or {}
+        if name then self.opts.name = name end
+        if fmt then self.opts.fmt = fmt end
+        self:Draw()
+    end
+
+    function chart:Resize(w, h)
+        self:SetSize(math.max(60, w), math.max(50, h))
+        self:Draw()
+    end
+
+    return chart
+end
+
+-- Wuber-style bar-chart helper (same engine, area/line visuals)
+local function MakeBars(parent, y, count, height, width, r, g, b, opts)
+    opts = opts or {}
+    local chart = MakeChart(parent, (opts.h or height) + 18, width, {
+        fmt = opts.fmt or "int",
+        name = opts.name or "Value",
+        color = { r or TC.accent[1], g or TC.accent[2], b or TC.accent[3] },
+    })
+    chart:SetPoint("TOPLEFT", parent, "TOPLEFT", 14, y)
+    return chart
+end
+
+local function DrawBars(chart, rows, name, fmt)
+    if chart then chart:SetData(rows, name, fmt) end
+end
+
+----------------------------------------------------------------- window (Wuber tablet)
+local WIN_MIN_W, WIN_MIN_H = 860, 600
+local WIN_MAX_W, WIN_MAX_H = 1800, 1200
+local WIN_DEF_W, WIN_DEF_H = 1040, 720
+
+local function ClampSize(w, h)
+    w = tonumber(w) or WIN_DEF_W; h = tonumber(h) or WIN_DEF_H
+    if w < WIN_MIN_W then w = WIN_MIN_W elseif w > WIN_MAX_W then w = WIN_MAX_W end
+    if h < WIN_MIN_H then h = WIN_MIN_H elseif h > WIN_MAX_H then h = WIN_MAX_H end
+    return floor(w + 0.5), floor(h + 0.5)
+end
+
+local initW, initH = WIN_DEF_W, WIN_DEF_H
+if WA.db and WA.db.ui then initW, initH = ClampSize(WA.db.ui.w, WA.db.ui.h) end
+
+local frame = CreateFrame("Frame", "WuberAbuseWindow", UIParent, "BackdropTemplate")
+frame:SetSize(initW, initH)
+frame:SetPoint("CENTER")
+frame:SetFrameStrata("MEDIUM")
+frame:SetMovable(true); frame:EnableMouse(true)
+frame:RegisterForDrag("LeftButton")
+frame:SetScript("OnDragStart", function(self) self:StartMoving() end)
+frame:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+frame:SetClampedToScreen(true)
+frame:SetResizable(true)
+if frame.SetResizeBounds then
+    pcall(frame.SetResizeBounds, frame, WIN_MIN_W, WIN_MIN_H, WIN_MAX_W, WIN_MAX_H)
+else
+    if frame.SetMinResize then pcall(frame.SetMinResize, frame, WIN_MIN_W, WIN_MIN_H) end
+    if frame.SetMaxResize then pcall(frame.SetMaxResize, frame, WIN_MAX_W, WIN_MAX_H) end
+end
+Panel(frame, TC.black, 0.98, 1, 1, TC.line, 0)
+
+-- header band (nightTop) + violet brand line
+local headerBg = frame:CreateTexture(nil, "BACKGROUND")
+headerBg:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -1)
+headerBg:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -1)
+headerBg:SetHeight(62)
+headerBg:SetColorTexture(TC.nightTop[1], TC.nightTop[2], TC.nightTop[3], 1)
+local brandLine = frame:CreateTexture(nil, "ARTWORK")
+brandLine:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -1)
+brandLine:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -1)
+brandLine:SetHeight(2)
+brandLine:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 1)
+frame:Hide()
+if _G.UISpecialFrames then tinsert(UISpecialFrames, "WuberAbuseWindow") end
+
+local title = FS(frame, "OVERLAY", FONT_TITLE)
+title:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -6)
+title:SetText("Wuber Abuse")
+title:SetTextColor(C(TC.white))
+local titleDot = FS(frame, "OVERLAY", FONT_TITLE)
+titleDot:SetPoint("LEFT", title, "RIGHT", 6, 0)
+titleDot:SetText("|cffA974F5\226\151\143|r")
+local titleTag = FS(frame, "OVERLAY", FONT_TINY)
+titleTag:SetPoint("LEFT", titleDot, "RIGHT", 8, -1)
+titleTag:SetText("|cffABA5C9TABLET|r")
+local versionLbl = FS(frame, "OVERLAY", FONT_TINY)
+versionLbl:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -48, -14)
+versionLbl:SetJustifyH("RIGHT")
+versionLbl:SetText("|cffABA5C9WUBER COMPANION|r   |cff6F6990v" .. WA.Version .. "|r")
+
+local closeB = CreateFrame("Button", nil, frame)
+closeB:SetSize(26, 26)
+closeB:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -10)
+StyleButton(closeB, false)
+closeB.fs:SetText("x")
+closeB.fs:SetFontObject(FONT_HEADING)
+closeB:SetScript("OnClick", function() frame:Hide() end)
+local function reclose() closeB:ClearAllPoints(); closeB:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -10) end
+reclose()
+
+-- resize grip: drag the lower-right corner
+local grip = CreateFrame("Button", nil, frame)
+grip:SetSize(18, 18)
+grip:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -5, 5)
+grip:EnableMouse(true)
+Panel(grip, TC.card, 1, 1, 1, TC.line)
+for i = 1, 3 do
+    local dot = grip:CreateTexture(nil, "ARTWORK")
+    dot:SetSize(2, 2)
+    dot:SetPoint("BOTTOMRIGHT", grip, "BOTTOMRIGHT", -(i * 3 + 1), i * 3 + 1)
+    dot:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 0.95)
+end
+grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
+grip:SetScript("OnMouseUp", function() frame:StopMovingOrSizing() end)
+grip:SetScript("OnEnter", function(self) UI.ShowTip(self, "Resize window", "Drag to resize Wuber Abuse. The layout adapts to the new size and is saved per profile.") end)
+grip:SetScript("OnLeave", function() UI.HideTip() end)
+
+-- slim Wuber scrollbar helpers (shared by grids + the Wuber recording list)
+local function ScrollMax(sf)
+    if not (sf and sf.GetVerticalScrollRange) then return 0 end
+    local a, b = sf:GetVerticalScrollRange()
+    if type(a) == "number" and type(b) == "number" then return Max(a, b) end
+    return tonumber(a) or tonumber(b) or 0
+end
+
+-- Slim Wuber scrollbar: hides ScrollFrameTemplate's Blizzard art and overlays a 4px track + violet thumb.
+local function SkinScrollSF(sf, trackParent, width)
+    local w = width or 4
+    local sbar = sf.ScrollBar
+    if not sbar and sf.GetName then
+        local nm = sf:GetName()
+        if nm then sbar = _G[nm .. "ScrollBar"] end
+    end
+    if sbar and (type(sbar) == "table" or type(sbar) == "userdata") and sbar.Hide then pcall(sbar.Hide, sbar) end
+    local track = CreateFrame("Frame", nil, trackParent or sf)
+    track:SetWidth(w)
+    track:SetHeight(10)
+    local bg = track:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(track)
+    bg:SetColorTexture(TC.card[1], TC.card[2], TC.card[3], 0.9)
+    local thumb = track:CreateTexture(nil, "ARTWORK")
+    thumb:SetWidth(w)
+    thumb:SetHeight(20)
+    thumb:SetColorTexture(TC.accent[1], TC.accent[2], TC.accent[3], 0.95)
+    thumb:SetPoint("TOPLEFT", track, "TOPLEFT", 0, 0)
+    track:Hide()
+    local function update()
+        local range = ScrollMax(sf)
+        local th = tonumber(track:GetHeight()) or 0
+        if range <= 0 or th <= 0 then track:Hide(); return end
+        local cur = tonumber(sf:GetVerticalScroll()) or 0
+        if cur < 0 then cur = 0 elseif cur > range then cur = range end
+        local contentH = th + range
+        local thumbH = math.max(18, floor(th * th / contentH + 0.5))
+        if thumbH > th then thumbH = th end
+        thumb:ClearAllPoints()
+        thumb:SetSize(w, thumbH)
+        thumb:SetPoint("TOPLEFT", track, "TOPLEFT", 0, -floor((th - thumbH) * (cur / range) + 0.5))
+        track:Show()
+    end
+    track:SetScript("OnSizeChanged", function() update() end)
+    sf._slimUpdate = update
+    sf:SetScript("OnVerticalScroll", function() update() end)
+    sf:SetScript("OnSizeChanged", function() update() end)
+    return track, update
+end
+
+----------------------------------------------------------------- pages
+local TABS = { "General", "Invite", "Spot", "Live", "Crew", "Riders", "Customers", "Spots", "Wuber", "Help" }
+local TAB_TIPS = {
+    General   = "Master switch, Wuber connection info, hook settings (keep hooks OFF), profile reset.",
+    Invite    = "Bulk invite engine: rate, burst, group cap, auto-accept, name sources and queue status.",
+    Spot      = "Your own summon spot: force #1, keep-alive bump interval, priority value and label patterns.",
+    Live      = "Drivers online + places right now, with a 24h orders-per-hour chart for the selected place.",
+    Crew      = "Tracked drivers: summons/hour, gold, uptime and a 14-day gold chart.",
+    Riders    = "Per-rider summons/gold, averages, peak hour, 12h summons chart and best locations overview.",
+    Customers = "Live customers with status, plus paid / finished history and driver payouts.",
+    Spots     = "Best places to stand right now: est gold/h, 24h gold curve and your own daily gold.",
+    Wuber     = "Record Wuber calls and replay them (x1, xN or loop).",
+    Help      = "Slash commands, macro usage and how the addon works.",
+}
+local pages, tabBtns = {}, {}
+local TAB_GAP = 5
+local activeTab = "General"
+
+local function ShowTab(name)
+    activeTab = name
+    for n, p in pairs(pages) do p:Hide() end
+    for n, b in pairs(tabBtns) do
+        if b.SetActive then b:SetActive(n == name) end
+    end
+    if pages[name] then pages[name]:Show() end
+    if UI.Layout then UI.Layout() end
+    if name == "Crew" and WA.Crew and WA.Crew.Refresh then
+        WA.Crew.lastRefresh = 0
+        WA.Crew.Refresh()
+    elseif name == "Spots" and WA.Spots and WA.Spots.Refresh then
+        WA.Spots.lastRefresh = 0
+        WA.Spots.Refresh()
+    elseif name == "Riders" and WA.Riders and WA.Riders.Refresh then
+        WA.Riders.lastRefresh = 0
+        WA.Riders.Refresh()
+    elseif name == "Customers" and WA.Customers and WA.Customers.Refresh then
+        WA.Customers.lastRefresh = 0
+        WA.Customers.Refresh()
+    end
+    WA.UIRefresh = true
+end
+
+local function NewPage(name)
+    local p = CreateFrame("Frame", nil, frame)
+    p:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -68)
+    p:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, 30)
+    p:Hide()
+    pages[name] = p
+    return p
+end
+
+for i, name in ipairs(TABS) do
+    local b = Button(frame, name, function() ShowTab(name) end, 70, 26, false, name, TAB_TIPS[name] or "Open this tab.")
+    tabBtns[name] = b
+    b:SetActive(name == activeTab)
+end
+
+---------------------------------------------------------------- General
+local info1, info2
+do
+    local p = NewPage("General")
+    local st = Stack(p, -6)
+
+    local r = st.Add(26)
+    CheckBox(r, "Enable WuberAbuse (master switch)",
+        function() return WA.db.enabled end, function(v) WA.db.enabled = v end)
+
+    r = st.Add(26)
+    CheckBox(r, "Enable Wuber function hooks (advanced - KEEP OFF: breaks Wuber channels + taints buttons)",
+        function() return WA.db.hook.enabled end, function(v) WA.db.hook.enabled = v end)
+
+    r = st.Add(44)
+    Slider(r, "Wuber hook depth (how deep to walk Wuber tables)", 0, 4, 1,
+        function() return WA.db.hook.depth end,
+        function(v) WA.db.hook.depth = floor(v) end,
+        function(v) return floor(v) .. " levels" end)
+
+    r = st.Add(26)
+    CheckBox(r, "Log hooked Wuber calls",
+        function() return WA.db.hook.log end, function(v) WA.db.hook.log = v end)
+    r = st.Add(26)
+    CheckBox(r, "Store last args (needed for bump + replay)",
+        function() return WA.db.hook.storeArgs end, function(v) WA.db.hook.storeArgs = v end)
+
+    r = st.Add(30)
+    local b1 = Button(r, "Scan Wuber now", function() H.Scan() end, 140); b1:SetPoint("LEFT")
+    local b2 = Button(r, "Probe / dump", function() H.Probe() end, 130)
+    b2:SetPoint("LEFT", b1, "RIGHT", 6, 0)
+    local b3 = Button(r, "Find my spot", function() Spot.Detect() end, 130)
+    b3:SetPoint("LEFT", b2, "RIGHT", 6, 0)
+    local b4 = Button(r, "Reset profile", function() WA.ResetProfile() end, 110)
+    b4:SetPoint("LEFT", b3, "RIGHT", 6, 0)
+
+    r = st.Add(20)
+    info1 = NewLabel(r, "", 0.7, 0.85, 1)
+    r = st.Add(20)
+    info2 = NewLabel(r, "", 0.7, 0.85, 1)
+
+    UI.RefreshGeneral = function()
+        info1.fs:SetFormattedText("Wuber: %s | namespaces: %d | hooked fns: %d | errors: %d",
+            H.detected and "|cff33E07ADETECTED|r" or "|cffFF5C7ANOT FOUND|r",
+            #H.NamespaceList(), H.Count(), WA.Session.errors)
+        info2.fs:SetFormattedText("invites: %d | bumps: %d | forced #1: %d | replays: %d",
+            WA.Session.invites, WA.Session.bumps, WA.Session.forced, WA.Session.replays)
+    end
+    p.layout = function(w, h) st:Resize(math.max(200, w - 28)) end
+end
+
+---------------------------------------------------------------- Invite
+local invStat
+do
+    local p = NewPage("Invite")
+    local st = Stack(p, -6)
+
+    local r = st.Add(26)
+    CheckBox(r, "Auto invite (rate-limited bulk invites)",
+        function() return WA.db.invite.enabled end, function(v) WA.db.invite.enabled = v end)
+
+    r = st.Add(44)
+    Slider(r, "Invite rate (per second)", 1, 40, 1,
+        function() return WA.db.invite.rate end,
+        function(v) WA.db.invite.rate = floor(v) end,
+        function(v) return floor(v) .. " / sec" end)
+
+    r = st.Add(44)
+    Slider(r, "Burst (max per tick)", 1, 20, 1,
+        function() return WA.db.invite.burst end,
+        function(v) WA.db.invite.burst = floor(v) end,
+        function(v) return tostring(floor(v)) end)
+
+    r = st.Add(44)
+    Slider(r, "Flush interval (s)", 0.02, 1.00, 0.01,
+        function() return WA.db.invite.tick end,
+        function(v) WA.db.invite.tick = v end,
+        function(v) return string.format("%.2f s", v) end)
+
+    r = st.Add(44)
+    Slider(r, "Stop inviting at group size (0 = off)", 0, 40, 1,
+        function() return WA.db.invite.maxMembers end,
+        function(v) WA.db.invite.maxMembers = floor(v) end,
+        function(v) return floor(v) == 0 and "off" or floor(v) .. " members" end)
+
+    r = st.Add(26)
+    CheckBox(r, "Auto-accept incoming invites (no popup)",
+        function() return WA.db.invite.autoAccept end, function(v) WA.db.invite.autoAccept = v end)
+    r = st.Add(26)
+    CheckBox(r, "Auto convert to raid",
+        function() return WA.db.invite.autoRaid end, function(v) WA.db.invite.autoRaid = v end)
+    r = st.Add(26)
+    CheckBox(r, "De-duplicate names",
+        function() return WA.db.invite.dedupe end, function(v) WA.db.invite.dedupe = v end)
+
+    r = st.Add(52)
+    CheckBoxGrid(r, { "whisper", "party", "lfg", "wuber", "friends", "guild" },
+        function(n) return WA.db.invite.sources[n] end,
+        function(n, v) WA.db.invite.sources[n] = v end)
+
+    r = st.Add(30)
+    local bQ = Button(r, "Rescan names", function() Inv.Rescan(true) end, 130); bQ:SetPoint("LEFT")
+    local bC = Button(r, "Clear queue", function() Inv.queue, Inv.seen = {}, {} end, 110)
+    bC:SetPoint("LEFT", bQ, "RIGHT", 6, 0)
+    local bS = Button(r, "ABUSE NOW", function() Inv.Rescan(false); Inv.Flush(); Spot.Now() end, 110, 26, true, "ABUSE NOW", "Rescan names, flush the invite queue and force your spot to #1 in every Wuber list.")
+    bS:SetPoint("LEFT", bC, "RIGHT", 6, 0)
+
+    r = st.Add(20)
+    invStat = NewLabel(r, "", 0.7, 0.85, 1)
+    UI.RefreshInvite = function()
+        invStat.fs:SetFormattedText("queue: %d | sent: %d | actual: %.1f/sec | group: %d",
+            #Inv.queue, Inv.sent, Inv.PerSecond(), GroupSize())
+    end
+    p.layout = function(w, h) st:Resize(math.max(200, w - 28)) end
+end
+
+----------------------------------------------------------------- Spot
+local spotStat
+do
+    local p = NewPage("Spot")
+    local st = Stack(p, -6)
+
+    local r = st.Add(26)
+    CheckBox(r, "Force my spot to #1 in every list Wuber returns",
+        function() return WA.db.spot.forceFirst end, function(v) WA.db.spot.forceFirst = v end)
+    r = st.Add(26)
+    CheckBox(r, "Auto-fire select / use / teleport calls",
+        function() return WA.db.spot.autoSelect end, function(v) WA.db.spot.autoSelect = v end)
+
+    r = st.Add(44)
+    Slider(r, "Keep-alive bump interval (re-fire add/update/sync)", 0.25, 15, 0.25,
+        function() return WA.db.spot.bump end,
+        function(v) WA.db.spot.bump = v end,
+        function(v) return string.format("%.2f s", v) end)
+
+    r = st.Add(44)
+    Slider(r, "Forced priority value", 1, 999999, 1,
+        function() return WA.db.spot.priorityValue end,
+        function(v) WA.db.spot.priorityValue = floor(v) end,
+        function(v) return tostring(floor(v)) end)
+
+    r = st.Add(46)
+    TextBox(r, "Owner field names (comma separated)",
+        function() return table.concat(WA.db.spot.ownerKeys, ",") end,
+        function(v) WA.db.spot.ownerKeys = SplitList(v) end)
+    r = st.Add(46)
+    TextBox(r, "Priority field names (comma separated)",
+        function() return table.concat(WA.db.spot.prioKeys, ",") end,
+        function(v) WA.db.spot.prioKeys = SplitList(v) end)
+
+    r = st.Add(46)
+    TextBox(r, "Keep-alive / refresh label pattern",
+        function() return WA.db.spot.refreshLabels end,
+        function(v) WA.db.spot.refreshLabels = v end)
+    r = st.Add(46)
+    TextBox(r, "Select / use label pattern",
+        function() return WA.db.spot.selectLabels end,
+        function(v) WA.db.spot.selectLabels = v end)
+
+    r = st.Add(30)
+    local b1 = Button(r, "Bump spot now", function() WA.Print("bumped", Spot.BumpNow(), "calls") end, 130)
+    b1:SetPoint("LEFT")
+    local b2 = Button(r, "ABUSE NOW (bump+select+#1)", function() Spot.Now() end, 200, 26, true, "ABUSE NOW", "Bump every keep-alive label, fire select/use calls and re-sort every Wuber list so your spot is #1.")
+    b2:SetPoint("LEFT", b1, "RIGHT", 6, 0)
+
+    r = st.Add(20)
+    spotStat = NewLabel(r, "", 0.7, 0.85, 1)
+    UI.RefreshSpot = function()
+        spotStat.fs:SetFormattedText("bumps: %d | lists re-ordered: %d", Spot.bumps, Spot.forced)
+    end
+    p.layout = function(w, h) st:Resize(math.max(200, w - 28)) end
+end
+
+---------------------------------------------------------------- Wuber
+local rows
+do
+    local p = NewPage("Wuber")
+    local st = Stack(p, -6)
+
+    local r = st.Add(30)
+    local bRec = Button(r, "Start recording", function()
+        H.recording = not H.recording
+        bRec:SetText(H.recording and "Stop recording" or "Start recording")
+    end, 150); bRec:SetPoint("LEFT")
+    local bP1 = Button(r, "Play x1", function() H.Playback(1, WA.db.play.delay) end, 80)
+    bP1:SetPoint("LEFT", bRec, "RIGHT", 6, 0)
+    local bPx = Button(r, "Play xN", function()
+        H.Playback(WA.db.play.count, WA.db.play.delay, WA.db.play.loop)
+    end, 80); bPx:SetPoint("LEFT", bP1, "RIGHT", 6, 0)
+    local bLoop = Button(r, "Loop: OFF", function()
+        WA.db.play.loop = not WA.db.play.loop
+        bLoop:SetText("Loop: " .. (WA.db.play.loop and "ON" or "OFF"))
+    end, 95); bLoop:SetPoint("LEFT", bPx, "RIGHT", 6, 0)
+
+    r = st.Add(44)
+    Slider(r, "Playback delay", 0.01, 1.00, 0.01,
+        function() return WA.db.play.delay end,
+        function(v) WA.db.play.delay = v end,
+        function(v) return string.format("%.2f s", v) end)
+    r = st.Add(44)
+    Slider(r, "Playback count (xN)", 1, 100, 1,
+        function() return WA.db.play.count end,
+        function(v) WA.db.play.count = floor(v) end,
+        function(v) return tostring(floor(v)) end)
+
+    r = st.Add(190)
+    local listRow = r
+    local sf = CreateFrame("ScrollFrame", nil, r, "ScrollFrameTemplate")
+    sf:SetPoint("TOPLEFT"); sf:SetPoint("BOTTOMRIGHT", r, "BOTTOMRIGHT", -18, 0)
+    local child = CreateFrame("Frame", nil, sf)
+    child:SetSize(600, 8 * 22)
+    sf:SetScrollChild(child)
+    local wTrack, wUpdate = SkinScrollSF(sf, r, 4)
+    wTrack:ClearAllPoints()
+    wTrack:SetPoint("TOPLEFT", sf, "TOPRIGHT", 8, 0)
+    wTrack:SetPoint("BOTTOMLEFT", sf, "BOTTOMRIGHT", 8, 0)
+    child:SetScript("OnSizeChanged", function() wUpdate() end)
+
+    rows = {}
+    for i = 1, 8 do
+        local row = CreateFrame("Frame", nil, child)
+        row:SetSize(600, 22)
+        row:SetPoint("TOPLEFT", 0, -(i - 1) * 22)
+        local fs = FS(row, "OVERLAY", F_SMALL)
+        fs:SetPoint("LEFT", row, "LEFT", 2, 0)
+        fs:SetPoint("RIGHT", row, "RIGHT", -62, 0)
+        fs:SetJustifyH("LEFT")
+        row.fs = fs
+        local b = Button(row, "replay",
+            function() H.Replay(row.label, WA.db.play.count, WA.db.play.delay) end, 56, 20)
+        b:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+        row.btn = b
+        row:Hide()
+        rows[#rows + 1] = row
+    end
+
+    UI.RefreshWuber = function()
+        local list = H.Top(#rows)
+        for i, row in ipairs(rows) do
+            local e = list[i]
+            if e then
+                row.label = e.label
+                row.fs:SetFormattedText("%-72s |cffF9C53E%d|r", e.label, e.count)
+                row:Show()
+            else
+                row:Hide()
+            end
+        end
+    end
+    p.layout = function(w, h)
+        local inner = math.max(200, w - 28)
+        st:Resize(inner)
+        local top = -st.off + 30 + 4 + 46 + 4 + 48 + 4
+        local listH = math.max(100, h - top - 6)
+        listRow:SetHeight(listH)
+        local rw = math.max(180, inner - 26)
+        child:SetWidth(rw)
+        for _, row in ipairs(rows) do row:SetWidth(rw) end
+    end
+end
+
+----------------------------------------------------------------- Help (two-column tablet layout)
+do
+    local p = NewPage("Help")
+    local left = Stack(p, -6, 14)
+    local right = Stack(p, -6, 14)
+    local lines = {
+        { "SLASH COMMANDS", true },
+        { "/wab            - open window" },
+        { "/wab on | off   - master switch" },
+        { "/wab scan       - re-scan Wuber (hooks stay off)" },
+        { "/wab probe      - namespaces + top hooked functions" },
+        { "/wab detect     - show where Wuber stores YOUR spot" },
+        { "/wab go         - ABUSE NOW (bump + select + force #1 + invite)" },
+        { "/wab now        - force #1 spot immediately" },
+        { "/wab invite     - pull names from all sources into the queue" },
+        { "/wab record     - start/stop recording Wuber calls" },
+        { "/wab play [n]   - playback recording n times" },
+        { "/wab reset      - reset this character profile" },
+        { "/wab live       - drivers online + places + orders/hour graph" },
+        { "/wab places     - print top places (orders, competition, demand)" },
+        { "/wab drivers    - print drivers online grouped by location" },
+        { "/wab crew       - driver gold/summons/uptime table + gold chart" },
+        { "/wab riders     - per-driver summons/hour + best locations window" },
+        { "/wab customers  - live summon customers (status) + paid history" },
+        { "/wab spots      - best place + best gold/hour recommendations" },
+        { " " },
+        { "MACROS / KEYBINDS (slash commands only - do NOT use /run)", true },
+        { "/wab now        - force #1 spot right now" },
+        { "/wab invite     - rescan all sources and invite" },
+        { "/wab scan       - re-scan Wuber" },
+        { "/wab works inside macros and keybinds too." },
+        { " " },
+        { "HOW THE ABUSE WORKS (function hooks are OFF by default - keep them off)", true },
+        { "1. When hooks are enabled, matching Wuber functions are wrapped." },
+        { "2. Any list Wuber returns is re-sorted so YOUR entry is index 1 and its" },
+        { "   priority/weight/score is forced to the max value." },
+        { "3. A keep-alive timer re-fires Wuber add/update/sync calls, so your spot" },
+        { "   always looks newest -> always the first recommended one." },
+        { "4. The invite engine bulk-invites at the configured rate and auto-accepts" },
+        { "   incoming invites with no popup." },
+        { "5. Record + playback replays Wuber calls faster than any human click." },
+        { " " },
+        { "TABLET UI", true },
+        { "Drag the lower-right corner to resize. The layout, tables and charts follow." },
+        { "Hover any column name or short label for its meaning." },
+        { "Window size is saved per profile." },
+    }
+    local split = ceil(#lines / 2)
+    for i, L in ipairs(lines) do
+        local st = (i <= split) and left or right
+        local r = st.Add(L[2] and 24 or 20)
+        local lbl
+        if L[2] then
+            lbl = NewLabel(r, L[1] or "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_HEADING)
+        else
+            lbl = NewLabel(r, L[1] or "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        end
+        lbl:SetPoint("TOPLEFT", r, "TOPLEFT")
+    end
+    p.layout = function(w, h)
+        local colW = math.max(180, floor((w - 40) / 2))
+        left:Resize(colW); right:Resize(colW)
+        right.rows[1]:ClearAllPoints()
+        right.rows[1]:SetPoint("TOPLEFT", p, "TOPLEFT", 14 + colW + 12, right.off)
+    end
+end
+
+--=======================================================================
+--  LIVE OVERVIEW + LOCAL HISTORY  (level 1 friendly, read-only on Wuber)
+--=======================================================================
+local Live = {
+    sort = "location", asc = true,
+    psort = "orders", pasc = false,
+    sel = nil,
+    drivers = {}, places = {},
+    lastRefresh = 0,
+}
+WA.Live = Live
+
+local function WuberW()
+    local W = _G.Wuber
+    if type(W) ~= "table" then return nil end
+    return W
+end
+
+-- SavedVariables: WuberAbuseDB.history = { places = { [place] = { hours = { [epochHour] = {...} } } }, seen = {...} }
+function Live.Hist()
+    local acc = WA.accountDB
+    if type(acc) ~= "table" then return nil end
+    local h = acc.history
+    if type(h) ~= "table" then
+        h = { places = {}, seen = {} }
+        acc.history = h
+    end
+    if type(h.places) ~= "table" then h.places = {} end
+    if type(h.seen) ~= "table" then h.seen = {} end
+    return h
+end
+
+-- SavedVariables: WuberAbuseDB.track = drivers (gold/summons/uptime/place history) + money snapshots
+function Live.Track()
+    local acc = WA.accountDB
+    if type(acc) ~= "table" then return nil end
+    local t = acc.track
+    if type(t) ~= "table" then t = {}; acc.track = t end
+    if type(t.drivers) ~= "table" then t.drivers = {} end
+    if type(t.money) ~= "table" then t.money = { hours = {}, days = {} } end
+    if type(t.money.hours) ~= "table" then t.money.hours = {} end
+    if type(t.money.days) ~= "table" then t.money.days = {} end
+    if type(t.cust) ~= "table" then t.cust = {} end
+    if type(t.cust.live) ~= "table" then t.cust.live = {} end
+    if type(t.cust.history) ~= "table" then t.cust.history = {} end
+    return t
+end
+
+local function PriceOf(W, d)
+    local price = tonumber(d and d.price) or 0
+    if W and type(W.OrderPrice) == "function" then
+        local ok, p = pcall(W.OrderPrice, d)
+        if ok and tonumber(p) then price = tonumber(p) end
+    end
+    return price
+end
+Live.PriceOf = PriceOf
+
+local function FmtDur(sec)
+    sec = floor(tonumber(sec) or 0)
+    if sec < 60 then return sec .. "s" end
+    if sec < 3600 then return floor(sec / 60) .. "m" end
+    local h = floor(sec / 3600)
+    local m = floor((sec % 3600) / 60)
+    return h .. "h" .. (m > 0 and (m .. "m") or "")
+end
+Live.FmtDur = FmtDur
+
+local function HourBucket(hist, place, hour)
+    local p = hist.places[place]
+    if type(p) ~= "table" then p = { hours = {} }; hist.places[place] = p end
+    if type(p.hours) ~= "table" then p.hours = {} end
+    local b = p.hours[hour]
+    if type(b) ~= "table" then b = {}; p.hours[hour] = b end
+    return b
+end
+
+-- one sample of live Wuber data into the hourly history (cheap, safe to call often)
+function Live.Sample()
+    if Live.SampleMoney then Live.SampleMoney() end
+    local W = WuberW()
+    local hist = Live.Hist()
+    if not W or not hist then return end
+    local hour = floor(time() / 3600)
+
+    -- 1. customer orders: new asks heard (Wuber counts them in rolling 10-min buckets)
+    local BZ = W.BusyZones
+    local hourMap
+    if type(BZ) == "table" and type(BZ.HourByPlace) == "function" then
+        local ok, res = pcall(BZ.HourByPlace)
+        if ok and type(res) == "table" then hourMap = res end
+    end
+    if hourMap then
+        for place, cur in pairs(hourMap) do
+            if type(place) == "string" and place ~= "" then
+                cur = floor(tonumber(cur) or 0)
+                local prev = hist.seen[place]
+                if prev == nil then
+                    hist.seen[place] = cur
+                elseif cur > prev then
+                    local b = HourBucket(hist, place, hour)
+                    b.orders = (b.orders or 0) + (cur - prev)
+                    hist.seen[place] = cur
+                elseif cur < prev then
+                    hist.seen[place] = cur
+                end
+            end
+        end
+        for place in pairs(hist.seen) do
+            if hourMap[place] == nil then hist.seen[place] = nil end
+        end
+    end
+
+    -- 2. competition + demand peaks per place (Wuber's own place summary)
+    local DL = W.DriverList
+    local summary
+    if type(DL) == "table" and type(DL.PlaceSummary) == "function" then
+        local ok, res = pcall(DL.PlaceSummary)
+        if ok and type(res) == "table" then summary = res end
+    end
+    if summary then
+        for _, e in ipairs(summary) do
+            if type(e) == "table" and type(e.place) == "string" and e.place ~= "" then
+                local b = HourBucket(hist, e.place, hour)
+                local function up(k, v)
+                    v = floor(tonumber(v) or 0)
+                    if v > (b[k] or 0) then b[k] = v end
+                end
+                up("drivers", e.drivers)
+                up("open", e.open)
+                up("waiting", e.waiting)
+                up("bounty", e.bountyRiders)
+                up("asked", e.askedHour)
+                local lo = tonumber(e.lo)
+                if lo and lo > 0 and (not b.price or lo < b.price) then b.price = lo end
+            end
+        end
+    end
+
+    -- 3. prune: keep last 48 hours
+    for place, p in pairs(hist.places) do
+        if type(p) == "table" and type(p.hours) == "table" then
+            local n = 0
+            for h in pairs(p.hours) do
+                if type(h) ~= "number" or h < hour - 48 then
+                    p.hours[h] = nil
+                else
+                    n = n + 1
+                end
+            end
+            if n == 0 then hist.places[place] = nil end
+        end
+    end
+    if Live.SampleHod then Live.SampleHod() end
+    if Live.SampleDrivers then Live.SampleDrivers() end
+    if Live.SampleCustomers then Live.SampleCustomers() end
+end
+
+function Live.OrdersLast(place, hours, hourNow)
+    local hist = Live.Hist()
+    local p = hist and hist.places[place]
+    if type(p) ~= "table" or type(p.hours) ~= "table" then return 0 end
+    hours = hours or 24
+    local sum = 0
+    for h = hourNow - hours + 1, hourNow do
+        local b = p.hours[h]
+        if type(b) == "table" then sum = sum + (tonumber(b.orders) or 0) end
+    end
+    return sum
+end
+
+function Live.Series(place, count, hourNow)
+    local hist = Live.Hist()
+    local out = {}
+    count = count or 24
+    local p = hist and hist.places[place]
+    local hours = type(p) == "table" and type(p.hours) == "table" and p.hours or nil
+    for i = 1, count do
+        local h = hourNow - count + i
+        local b = hours and hours[h]
+        out[i] = {
+            hour     = h,
+            orders   = type(b) == "table" and (tonumber(b.orders) or 0) or 0,
+            drivers  = type(b) == "table" and (tonumber(b.drivers) or 0) or 0,
+            waiting  = type(b) == "table" and (tonumber(b.waiting) or 0) or 0,
+            bounty   = type(b) == "table" and (tonumber(b.bounty) or 0) or 0,
+            price    = type(b) == "table" and tonumber(b.price) or nil,
+        }
+    end
+    return out
+end
+
+local STATE_RANK = { open = 1, busy = 2, paused = 3 }
+
+local DRIVER_VALUE = {
+    name     = function(d) return strlower(d.name) end,
+    location = function(d) return strlower(d.dest) end,
+    state    = function(d) return STATE_RANK[d.state] or 4 end,
+    price    = function(d) return d.price end,
+    queue    = function(d) return d.queue end,
+    seats    = function(d) return d.seats or 0 end,
+    seen     = function(d) return d.ago or 1e12 end,
+    uptime   = function(d) return d.totalSecs or 0 end,
+    summons  = function(d) return d.totalSummons or 0 end,
+    gold     = function(d) return d.totalGold or 0 end,
+}
+local PLACE_VALUE = {
+    place     = function(p) return strlower(p.place) end,
+    open      = function(p) return p.open end,
+    busy      = function(p) return p.busy end,
+    waiting   = function(p) return p.waiting end,
+    askedHour = function(p) return p.askedHour end,
+    bounty    = function(p) return p.bountyRiders end,
+    lo        = function(p) return p.lo or math.huge end,
+    mid       = function(p) return p.mid or math.huge end,
+    orders    = function(p) return p.orders end,
+    status    = function(p) return p.status or "" end,
+}
+
+-- pull drivers + places from Wuber and sort with the current sort choice
+function Live.Build()
+    local W = WuberW()
+    local hourNow = floor(time() / 3600)
+    local drivers, places = {}, {}
+
+    if W then
+        local DL = W.DriverList
+        local list
+        if type(DL) == "table" and type(DL.Sorted) == "function" then
+            local ok, res = pcall(DL.Sorted, "ready")
+            if ok and type(res) == "table" then list = res end
+        end
+        if not list then
+            list = {}
+            for _, d in pairs(type(W.drivers) == "table" and W.drivers or {}) do list[#list + 1] = d end
+        end
+        local tr = Live.Track()
+        local dayKey = date("%Y%m%d", time())
+        local hourKey = floor(time() / 3600)
+        local now = GetTime()
+        for _, d in ipairs(list) do
+            if type(d) == "table" and type(d.name) == "string" then
+                local price = PriceOf(W, d)
+                local rec = tr and d.key and tr.drivers[d.key]
+                local dd = rec and rec.days and rec.days[dayKey]
+                local hb = rec and rec.hours and rec.hours[hourKey]
+                drivers[#drivers + 1] = {
+                    key       = d.key,
+                    name      = d.name,
+                    dest      = type(d.dest) == "string" and d.dest or "?",
+                    state     = type(d.state) == "string" and d.state or "?",
+                    price     = price,
+                    queue     = (tonumber(d.ahead) or 0) + (tonumber(d.queue) or 0),
+                    seats     = tonumber(d.seats),
+                    ago       = tonumber(d.heard) and Max(0, now - d.heard) or nil,
+                    wuberHour = d.wuberHour and true or nil,
+                    todaySecs = dd and (tonumber(dd.secs) or 0) or 0,
+                    todaySummons = dd and (tonumber(dd.summons) or 0) or 0,
+                    todayGold = dd and (tonumber(dd.gold) or 0) or 0,
+                    totalSecs = rec and (tonumber(rec.secs) or 0) or 0,
+                    totalSummons = rec and (tonumber(rec.summonTotal) or 0) or 0,
+                    totalGold = rec and (tonumber(rec.goldTotal) or 0) or 0,
+                    hourSummons = hb and (tonumber(hb.summons) or 0) or 0,
+                    hourGold = hb and (tonumber(hb.gold) or 0) or 0,
+                }
+            end
+        end
+
+        local summary
+        if type(DL) == "table" and type(DL.PlaceSummary) == "function" then
+            local ok, res = pcall(DL.PlaceSummary)
+            if ok and type(res) == "table" then summary = res end
+        end
+        local seenPlace = {}
+        if type(summary) == "table" then
+            for _, e in ipairs(summary) do
+                if type(e) == "table" and type(e.place) == "string" and e.place ~= "" then
+                    local row = {
+                        place        = e.place,
+                        open         = floor(tonumber(e.open) or 0),
+                        busy         = floor(tonumber(e.busy) or 0),
+                        drivers      = floor(tonumber(e.drivers) or 0),
+                        waiting      = floor(tonumber(e.waiting) or 0),
+                        askedHour    = floor(tonumber(e.askedHour) or 0),
+                        bountyRiders = floor(tonumber(e.bountyRiders) or 0),
+                        lo           = tonumber(e.lo),
+                        mid          = tonumber(e.mid),
+                        hi           = tonumber(e.hi),
+                        status       = type(e.status) == "string" and e.status or "",
+                        pressure     = tonumber(e.pressure) or 0,
+                        orders       = Live.OrdersLast(e.place, 24, hourNow),
+                    }
+                    places[#places + 1] = row
+                    seenPlace[e.place] = true
+                end
+            end
+        end
+        -- places with history in the last 24h but nothing live right now
+        local hist = Live.Hist()
+        if hist and type(hist.places) == "table" then
+            for place in pairs(hist.places) do
+                if type(place) == "string" and not seenPlace[place] then
+                    local orders = Live.OrdersLast(place, 24, hourNow)
+                    if orders > 0 then
+                        places[#places + 1] = {
+                            place = place, open = 0, busy = 0, drivers = 0, waiting = 0,
+                            askedHour = 0, bountyRiders = 0, status = "nodriver",
+                            pressure = 0, orders = orders,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    local dval = DRIVER_VALUE[Live.sort] or DRIVER_VALUE.location
+    local dasc = Live.asc
+    table.sort(drivers, function(a, b)
+        local va, vb = dval(a), dval(b)
+        if va == vb then
+            if a.dest ~= b.dest then return a.dest < b.dest end
+            return a.name < b.name
+        end
+        if dasc then return va < vb end
+        return va > vb
+    end)
+
+    local pval = PLACE_VALUE[Live.psort] or PLACE_VALUE.orders
+    local pasc = Live.pasc
+    table.sort(places, function(a, b)
+        local va, vb = pval(a), pval(b)
+        if va == vb then return a.place < b.place end
+        if pasc then return va < vb end
+        return va > vb
+    end)
+
+    Live.drivers, Live.places = drivers, places
+end
+
+---------------------------------------------------------------- live UI
+local function fmtCoin(c)
+    c = tonumber(c)
+    if not c or c <= 0 then return "-" end
+    local g = floor(c / 10000)
+    local s = floor((c % 10000) / 100)
+    if g > 0 then return string.format("%dg %02ds", g, s) end
+    if s > 0 then return string.format("%ds", s) end
+    return string.format("%dc", c % 100)
+end
+
+local function fmtAgo(sec)
+    if not sec then return "-" end
+    if sec < 60 then return floor(sec) .. "s" end
+    if sec < 3600 then return floor(sec / 60) .. "m" end
+    return string.format("%.1fh", sec / 3600)
+end
+
+local function stateText(s)
+    if s == "open" then return "|cffA974F5open|r" end
+    if s == "busy" then return "|cffF9C53Ebusy|r" end
+    if s == "paused" then return "|cff8B83ACpaused|r" end
+    return tostring(s)
+end
+
+local function statusText(s)
+    if s == "nodriver" then return "|cffFF5C7Ano driver|r" end
+    if s == "busy" then return "|cffF9C53Ebusy|r" end
+    if s == "crowded" then return "|cffABA5C9crowded|r" end
+    if s == "open" then return "|cffA974F5calm|r" end
+    return tostring(s or "")
+end
+
+local GRID_ROW_H = 17
+local HOUR_SLOTS = 24
+
+local DRIVER_COLS = {
+    { key = "name",     label = "Driver",   w = 118, tip = "Driver name as shown in Wuber's driver list." },
+    { key = "location", label = "Location", w = 132, tip = "Where the driver is currently offering rides (destination)." },
+    { key = "state",    label = "St",       w = 44,  tip = "Driver state: open (violet) = taking customers, busy (gold) = on a summon, paused (grey)." },
+    { key = "price",    label = "Price",    w = 64,  tip = "Current fare the driver charges. The H tag means a Wuber hourly price." },
+    { key = "queue",    label = "Q",        w = 34,  tip = "Queue: customers ahead of you / waiting for this driver." },
+    { key = "uptime",   label = "Up",       w = 52,  tip = "Uptime: how long this driver has been tracked online." },
+    { key = "summons",  label = "Sum",      w = 44,  tip = "Summons: total summon rides recorded for this driver." },
+    { key = "gold",     label = "Gold",     w = 86,  tip = "Gold: total recorded earnings of this driver from summons." },
+    { key = "seen",     label = "Seen",     w = 46,  tip = "Seen: how long ago this driver was last heard in Wuber's beacon." },
+}
+local PLACE_COLS = {
+    { key = "place",     label = "Place",    w = 172, tip = "Location / destination offered by Wuber drivers." },
+    { key = "open",      label = "Open",     w = 44,  tip = "Open: drivers currently free and taking customers at this place." },
+    { key = "busy",      label = "Busy",     w = 44,  tip = "Busy: drivers at this place who are currently on a summon." },
+    { key = "waiting",   label = "Wait",     w = 44,  tip = "Wait: customers currently waiting for a summon at this place." },
+    { key = "askedHour", label = "Ask/h",    w = 52,  tip = "Ask/h: summon requests (orders) heard at this place in the last hour." },
+    { key = "bounty",    label = "Bounty",   w = 54,  tip = "Bounty: riders with a bounty / bonus offer at this place right now." },
+    { key = "lo",        label = "Low",      w = 62,  tip = "Low: lowest fare currently offered at this place." },
+    { key = "orders",    label = "Ord/24h",  w = 62,  tip = "Ord/24h: orders heard at this place in the last 24 hours (tracked by WuberAbuse)." },
+    { key = "status",    label = "Status",   w = 64,  tip = "Demand status: calm (violet) = easy, busy (gold), crowded (grey), no driver (red)." },
+}
+
+local function GridScroll(grid, delta)
+    local sf = grid.sf
+    local maxScroll = ScrollMax(sf)
+    local cur = tonumber(sf:GetVerticalScroll()) or 0
+    local v = cur - delta * GRID_ROW_H * 2
+    if v < 0 then v = 0 elseif v > maxScroll then v = maxScroll end
+    sf:SetVerticalScroll(v)
+end
+
+local function GridApplyColumns(grid, row)
+    for j, c in ipairs(grid.cols) do
+        local fs = row.fs[j]
+        if fs then
+            fs:ClearAllPoints()
+            fs:SetPoint("LEFT", row, "LEFT", (grid.colX[j] or 0) + 2, 0)
+            fs:SetWidth(math.max(12, (grid.colW[j] or c.w) - 4))
+        end
+    end
+end
+
+local function GridRow(grid, i)
+    local row = grid.rows[i]
+    if row then return row end
+    row = CreateFrame("Frame", nil, grid.child)
+    row:SetSize(grid.width or 620, GRID_ROW_H)
+    row.fs = {}
+    for j, c in ipairs(grid.cols) do
+        local fs = FS(row, "OVERLAY", FONT_SMALL)
+        fs:SetJustifyH("LEFT")
+        fs:SetTextColor(C(TC.white))
+        fs:SetHeight(GRID_ROW_H)
+        if fs.SetJustifyV then fs:SetJustifyV("MIDDLE") end
+        row.fs[j] = fs
+    end
+    GridApplyColumns(grid, row)
+    row:EnableMouse(true)
+    row:EnableMouseWheel(true)
+    row:SetScript("OnMouseWheel", function(_, delta) GridScroll(grid, delta) end)
+    row:SetScript("OnMouseDown", function()
+        if grid.onRow and row.value ~= nil then grid.onRow(row.value) end
+    end)
+    grid.rows[i] = row
+    return row
+end
+
+local function MakeGrid(parent, cols, visibleRows, onHeader, onRow)
+    local g = { cols = cols, rows = {}, headers = {}, onRow = onRow, visibleRows = visibleRows or 5,
+                x = 14, y = 0, width = 620, parent = parent }
+    local head = CreateFrame("Frame", nil, parent)
+    head:SetSize(620, 18)
+    for i, c in ipairs(cols) do
+        local b = CreateFrame("Button", nil, head)
+        b:SetSize(c.w, 18)
+        b:EnableMouse(true)
+        local fs = FS(b, "OVERLAY", FONT_SMALL)
+        fs:SetText(c.label)
+        fs:SetJustifyH("LEFT")
+        fs:SetTextColor(C(TC.muted))
+        b.fs = fs
+        b:SetScript("OnClick", function() if onHeader then onHeader(c.key) end end)
+        Tip(b, c.label, c.tip or "Click to sort by this column.")
+        g.headers[i] = b
+    end
+    g.head = head
+
+    local sf = CreateFrame("ScrollFrame", nil, parent, "ScrollFrameTemplate")
+    sf:EnableMouseWheel(true)
+    sf:SetScript("OnMouseWheel", function(_, delta) GridScroll(g, delta) end)
+    local child = CreateFrame("Frame", nil, sf)
+    child:SetSize(620, 1)
+    sf:SetScrollChild(child)
+    local sbar, updateBar = SkinScrollSF(sf, parent, 4)
+    g.sf, g.child, g.sbar, g.updateBar = sf, child, sbar, updateBar
+    child:SetScript("OnSizeChanged", function() updateBar() end)
+    g.colX, g.colW = {}, {}
+
+    function g:Reflow(w)
+        w = math.max(120, floor(w + 0.5))
+        self.width = w
+        head:SetWidth(w)
+        local total = 0
+        for _, c in ipairs(cols) do total = total + (c.w or 60) end
+        local scale = total > 0 and (w / total) or 1
+        local x = 0
+        for i, c in ipairs(cols) do
+            local cw = (c.w or 60) * scale
+            if i == #cols then cw = math.max(24, w - x) end
+            self.colX[i], self.colW[i] = x, cw
+            local b = self.headers[i]
+            b:ClearAllPoints()
+            b:SetPoint("TOPLEFT", head, "TOPLEFT", x, 0)
+            b:SetSize(cw, 18)
+            b.fs:ClearAllPoints()
+            b.fs:SetPoint("LEFT", b, "LEFT", i > 1 and 4 or 0, 0)
+            b.fs:SetWidth(math.max(12, cw - 6))
+            x = x + cw
+        end
+        for _, row in ipairs(self.rows) do
+            row:SetWidth(w)
+            GridApplyColumns(self, row)
+        end
+    end
+
+    function g:Layout(x, y, w, rowsVisible)
+        self.x, self.y, self.visibleRows = x, y, rowsVisible or self.visibleRows
+        self:Reflow(w)
+        head:ClearAllPoints()
+        head:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
+        sf:ClearAllPoints()
+        sf:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y - 18 - 2)
+        sf:SetSize(w, self.visibleRows * GRID_ROW_H + 4)
+        child:SetWidth(w)
+        if self.sbar then
+            self.sbar:ClearAllPoints()
+            self.sbar:SetPoint("TOPLEFT", parent, "TOPLEFT", x + w + 3, y - 20)
+            self.sbar:SetSize(4, self.visibleRows * GRID_ROW_H + 4)
+        end
+        self.bottomY = y - 18 - 2 - (self.visibleRows * GRID_ROW_H + 4)
+        if self.updateBar then self.updateBar() end
+    end
+
+    function g:RefreshWidths() self:Reflow(self.width) end
+    return g
+end
+
+local function AddHeader(grid, onHeader)
+    for i, b in ipairs(grid.headers) do
+        b:SetScript("OnClick", function() onHeader(grid.cols[i].key) end)
+    end
+end
+
+
+local livePage
+local liveTopLabel
+local liveDrvGrid, livePlcGrid
+local liveChart
+local liveGraphInfo, liveEmptyLabel
+
+do
+    local p = NewPage("Live")
+    livePage = p
+
+    liveTopLabel = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+    liveTopLabel:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -2)
+    Tip(liveTopLabel, "Live overview", "Wuber connection, drivers online (open / busy), places seen and orders heard this hour. Read-only polling: function hooks are not needed.")
+
+    local t1 = NewLabel(p, "DRIVERS ONLINE  |  click a column header to sort", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+    t1:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -24)
+    Tip(t1, "Drivers online", "Live Wuber drivers. Click a column name to sort; hover any short column name (St, Q, Up, Sum) for its meaning.")
+
+    liveDrvGrid = MakeGrid(p, DRIVER_COLS, 6, nil, nil)
+    AddHeader(liveDrvGrid, function(key)
+        if Live.sort == key then Live.asc = not Live.asc else
+            Live.sort, Live.asc = key, (key ~= "price" and key ~= "queue" and key ~= "seen" and key ~= "gold" and key ~= "summons" and key ~= "uptime")
+        end
+        Live.lastRefresh = 0
+    end)
+
+    local t2 = NewLabel(p, "PLACES  |  competition + customers  |  click a row for its 24h orders chart", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+    t2:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -170)
+    Tip(t2, "Places", "Locations seen in Wuber. Click a row to draw its 24h orders chart below; hover short headers (Ask/h, Ord/24h, Low) for definitions.")
+
+    livePlcGrid = MakeGrid(p, PLACE_COLS, 5, nil, function(place)
+        Live.sel = place
+        Live.lastRefresh = 0
+    end)
+    AddHeader(livePlcGrid, function(key)
+        if Live.psort == key then Live.pasc = not Live.pasc else
+            Live.psort, Live.pasc = key, (key == "place" or key == "lo" or key == "mid")
+        end
+        Live.lastRefresh = 0
+    end)
+
+    liveGraphInfo = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+    liveGraphInfo:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -300)
+
+    liveChart = MakeChart(p, 160, 620, { fmt = "int", name = "Orders", color = TC.accent })
+    livePage.graph = liveChart
+
+    liveEmptyLabel = NewLabel(p, "history builds while you are online (sampled every 5s) - open this tab later to see orders per hour", TC.off[1], TC.off[2], TC.off[3], FONT_SMALL)
+    liveEmptyLabel:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -330)
+
+    p.layout = function(w, h)
+        local inner = math.max(200, floor(w - 28))
+        liveTopLabel:SetWidth(inner)
+        t1:SetWidth(inner); t2:SetWidth(inner)
+        liveDrvGrid:Layout(14, -42, inner, 6)
+        livePlcGrid:Layout(14, -188, inner, 5)
+        local infoY = livePlcGrid.bottomY - 8
+        liveGraphInfo:ClearAllPoints()
+        liveGraphInfo:SetPoint("TOPLEFT", p, "TOPLEFT", 14, infoY)
+        liveGraphInfo:SetWidth(inner)
+        local chartY = infoY - 22
+        liveEmptyLabel:ClearAllPoints()
+        liveEmptyLabel:SetPoint("TOPLEFT", p, "TOPLEFT", 28, chartY - 8)
+        liveEmptyLabel:SetWidth(inner - 28)
+        liveChart:ClearAllPoints()
+        liveChart:SetPoint("TOPLEFT", p, "TOPLEFT", 14, chartY)
+        liveChart:Resize(inner, math.max(100, h + chartY - 8))
+    end
+    -- hooks into Wuber (listeners exist even when Wuber loads after us; guard with pcall)
+    Live.lastSample = 0
+    local function HookWuber()
+        local W = WuberW()
+        if type(W) ~= "table" or Live.hookedW == W then return end
+        Live.hookedW = W
+        -- read-only polling only: no W.Listen, so Wuber's own event paths are never tainted
+    end
+    Live.HookWuber = HookWuber
+
+    local function RefreshDrivers()
+        local g = liveDrvGrid
+        if not g then return end
+        for i, c in ipairs(DRIVER_COLS) do
+            local h = g.headers[i]
+            local active = Live.sort == c.key
+            h.fs:SetText(c.label .. (active and (Live.asc and " ^" or " v") or ""))
+            h.fs:SetTextColor(active and TC.gold[1] or TC.muted[1], active and TC.gold[2] or TC.muted[2], active and TC.gold[3] or TC.muted[3])
+        end
+        local list = Live.drivers
+        local used = 0
+        for i = 1, #list do
+            local e = list[i]
+            local row = GridRow(g, i)
+            if used ~= i - 1 then end
+            row:SetPoint("TOPLEFT", g.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+            row.fs[1]:SetText(e.name)
+            row.fs[2]:SetText(e.dest)
+            row.fs[3]:SetText(stateText(e.state))
+            row.fs[4]:SetText((e.wuberHour and "|cffF9C53EH|r " or "") .. fmtCoin(e.price))
+            row.fs[5]:SetText(e.queue > 0 and tostring(e.queue) or "-")
+            row.fs[6]:SetText(FmtDur(e.totalSecs))
+            row.fs[7]:SetText(tostring(e.totalSummons or 0))
+            row.fs[8]:SetText((e.totalGold or 0) > 0 and fmtCoin(e.totalGold) or "-")
+            row.fs[9]:SetText(fmtAgo(e.ago))
+            row:Show()
+            used = i
+        end
+        for i = used + 1, #g.rows do g.rows[i]:Hide() end
+        g.child:SetHeight(Max(1, used * GRID_ROW_H))
+    end
+
+    local function RefreshPlaces()
+        local g = livePlcGrid
+        if not g then return end
+        for i, c in ipairs(PLACE_COLS) do
+            local h = g.headers[i]
+            local active = Live.psort == c.key
+            h.fs:SetText(c.label .. (active and (Live.pasc and " ^" or " v") or ""))
+            h.fs:SetTextColor(active and TC.gold[1] or TC.muted[1], active and TC.gold[2] or TC.muted[2], active and TC.gold[3] or TC.muted[3])
+        end
+        local list = Live.places
+        local used = 0
+        for i = 1, #list do
+            local e = list[i]
+            local row = GridRow(g, i)
+            row.value = e.place
+            row:SetPoint("TOPLEFT", g.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+            local sel = Live.sel == e.place
+            row.fs[1]:SetText((sel and "|cffF9C53E> " or "") .. e.place)
+            row.fs[2]:SetText(tostring(e.open))
+            row.fs[3]:SetText(tostring(e.busy))
+            row.fs[4]:SetText(tostring(e.waiting))
+            row.fs[5]:SetText(tostring(e.askedHour))
+            row.fs[6]:SetText(tostring(e.bountyRiders))
+            row.fs[7]:SetText(fmtCoin(e.lo))
+            row.fs[8]:SetText(tostring(e.orders))
+            row.fs[9]:SetText(statusText(e.status))
+            row:Show()
+            used = i
+        end
+        for i = used + 1, #g.rows do g.rows[i]:Hide() end
+        g.child:SetHeight(Max(1, used * GRID_ROW_H))
+    end
+
+    local function RefreshGraph(hourNow)
+        local place = Live.sel
+        if not place then
+            -- default: place with most orders in last 24h
+            local best
+            for _, r in ipairs(Live.places) do
+                if not best or r.orders > best.orders then best = r end
+            end
+            place = best and best.place
+            Live.sel = place
+        end
+        local series = place and Live.Series(place, HOUR_SLOTS, hourNow) or {}
+        local rows, total = {}, 0
+        for i = 1, HOUR_SLOTS do
+            local e = series[i] or { orders = 0 }
+            local hr = e.hour or hourNow
+            local orders = tonumber(e.orders) or 0
+            total = total + orders
+            rows[#rows + 1] = {
+                v = orders,
+                disp = tostring(orders),
+                label = date("%H", hr * 3600),
+                tipTitle = "Orders heard  -  " .. (place or "?") .. "  -  " .. date("%d %b %H:00", hr * 3600),
+                tip = {
+                    "Orders heard: " .. orders,
+                    "Peak drivers: " .. tostring(e.drivers or 0) .. "   Peak waiting: " .. tostring(e.waiting or 0)
+                        .. "   Peak bounty: " .. tostring(e.bounty or 0),
+                    e.price and ("Lowest fare: " .. fmtCoin(e.price)) or nil,
+                },
+            }
+        end
+        if place then
+            liveChart:SetData(rows, "Orders", "int")
+            liveEmptyLabel:Hide()
+            local nowRow
+            for _, r in ipairs(Live.places) do if r.place == place then nowRow = r break end end
+            liveGraphInfo.fs:SetText("ORDERS PER HOUR - LAST 24H  |  " .. Code(TC.gold) .. place .. "|r"
+                .. "   orders: " .. Code(TC.gold) .. total .. "|r"
+                .. (nowRow and ("   live: " .. nowRow.open .. " open / " .. nowRow.busy .. " busy, "
+                    .. nowRow.waiting .. " waiting, " .. nowRow.bountyRiders .. " bounty") or ""))
+        else
+            liveChart:SetData({}, "Orders", "int")
+            liveEmptyLabel:Show()
+            liveGraphInfo.fs:SetText("ORDERS PER HOUR - no places seen yet: open Wuber while online")
+        end
+    end
+    function Live.Refresh(force)
+        if not livePage or not livePage:IsShown() then return end
+        local t = GetTime()
+        if not force and t - (Live.lastRefresh or 0) < 1.0 then return end
+        Live.lastRefresh = t
+
+        Live.HookWuber()
+        Live.Sample()
+        Live.Build()
+
+        local hourNow = floor(time() / 3600)
+        local open, busy, totalDrivers = 0, 0, #Live.drivers
+        for i = 1, totalDrivers do
+            local d = Live.drivers[i]
+            if d.state == "open" then open = open + 1 elseif d.state == "busy" then busy = busy + 1 end
+        end
+        local ordersHour = 0
+        local hist = Live.Hist()
+        if hist then
+            for place, p in pairs(hist.places) do
+                local b = p.hours and p.hours[hourNow]
+                if type(b) == "table" then ordersHour = ordersHour + (tonumber(b.orders) or 0) end
+            end
+        end
+        local W = WuberW()
+        liveTopLabel.fs:SetFormattedText(
+            "Wuber: %s | drivers online: |cffF9C53E%d|r (open %d, busy %d) | places: %d | orders this hour: |cffF9C53E%d|r",
+            W and "|cff33E07Aloaded|r" or "|cffFF5C7Anot loaded|r",
+            totalDrivers, open, busy, #Live.places, ordersHour)
+
+        RefreshDrivers()
+        RefreshPlaces()
+        RefreshGraph(hourNow)
+    end
+
+    function Live.PrintPlaces()
+        Live.HookWuber()
+        Live.Sample()
+        Live.Build()
+        local list = {}
+        for i = 1, #Live.places do list[i] = Live.places[i] end
+        table.sort(list, function(a, b)
+            if a.orders ~= b.orders then return a.orders > b.orders end
+            return a.place < b.place
+        end)
+        WA.Print("places (orders last 24h | open/busy | waiting | ask/h | bounty | low):")
+        for i = 1, Min(12, #list) do
+            local r = list[i]
+            WA.Print(string.format("  %-22s ord %-3d | %d/%d | wait %d | ask/h %d | bounty %d | %s",
+                r.place, r.orders, r.open, r.busy, r.waiting, r.askedHour, r.bountyRiders, fmtCoin(r.lo)))
+        end
+        if #list == 0 then WA.Print("  no places seen yet") end
+    end
+
+    function Live.PrintDrivers()
+        Live.HookWuber()
+        Live.Sample()
+        Live.Build()
+        local byPlace = {}
+        local order = {}
+        for i = 1, #Live.drivers do
+            local d = Live.drivers[i]
+            if not byPlace[d.dest] then byPlace[d.dest] = {}; order[#order + 1] = d.dest end
+            local t = byPlace[d.dest]
+            t[#t + 1] = d
+        end
+        table.sort(order, function(a, b)
+            if #byPlace[a] ~= #byPlace[b] then return #byPlace[a] > #byPlace[b] end
+            return a < b
+        end)
+        WA.Print("drivers online:", #Live.drivers)
+        for i = 1, Min(12, #order) do
+            local place = order[i]
+            local list = byPlace[place]
+            local parts = {}
+            for j = 1, Min(6, #list) do
+                local d = list[j]
+                parts[#parts + 1] = string.format("%s (%s %s)", d.name, d.state, fmtCoin(d.price))
+            end
+            WA.Print(string.format("  %-20s x%d  %s%s", place, #list, table.concat(parts, ", "),
+                #list > 6 and " ..." or ""))
+        end
+        if #Live.drivers == 0 then WA.Print("  none heard yet - Wuber has to be loaded") end
+    end
+end
+
+--=======================================================================
+--  CREW (driver gold/summons/uptime) + SPOTS (best place/hours) + MY GOLD
+--  Everything persists in SavedVariables: WuberAbuseDB.track
+--=======================================================================
+do
+    -- ---------------------------------------------------------- sampling
+    -- Drivers: uptime, time per place, daily history, summons + gold estimates.
+    -- (Wuber only broadcasts driver status/price; seat drops / busy->open are
+    --  our estimate of summons, times their fare = estimated gold.)
+    function Live.SampleDrivers()
+        local W = WuberW()
+        local tr = Live.Track()
+        if not tr then return end
+        local list = (W and type(W.drivers) == "table") and W.drivers or {}
+        local nowE = time()
+        local dayKey = date("%Y%m%d", nowE)
+        for key, d in pairs(list) do
+            if type(d) == "table" and type(d.name) == "string" then
+                local k = d.key or key
+                local rec = tr.drivers[k]
+                if not rec then
+                    rec = { first = nowE, days = {} }
+                    tr.drivers[k] = rec
+                end
+                rec.name = d.name
+                local gap = rec._seenAt and (nowE - rec._seenAt) or 999
+                if gap > 15 then rec.prev = nil end
+                rec.lastSeen = nowE
+                if type(d.dest) == "string" and d.dest ~= "" then rec.lastPlace = d.dest end
+                rec.lastPrice = Live.PriceOf(W, d)
+                local st = (d.state == "open" or d.state == "busy" or d.state == "paused") and d.state or "paused"
+                rec.lastState = st
+
+                local dt = (gap > 0 and gap <= 15) and gap or 0
+                rec._seenAt = nowE
+
+                local dd = rec.days[dayKey]
+                if dt > 0 or not dd then
+                    if not dd then
+                        dd = { secs = 0, open = 0, summons = 0, gold = 0 }
+                        rec.days[dayKey] = dd
+                    end
+                    if dt > 0 then
+                        rec.secs = (tonumber(rec.secs) or 0) + dt
+                        rec[st] = (tonumber(rec[st]) or 0) + dt
+                        dd.secs = (tonumber(dd.secs) or 0) + dt
+                        if st == "open" then dd.open = (tonumber(dd.open) or 0) + dt end
+                        if rec.lastPlace then
+                            rec.places = type(rec.places) == "table" and rec.places or {}
+                            rec.places[rec.lastPlace] = (tonumber(rec.places[rec.lastPlace]) or 0) + dt
+                            dd.place = rec.lastPlace
+                        end
+                    end
+                end
+
+                -- summons estimate: group seats dropped (fallback busy -> open when seats unknown)
+                local seats = tonumber(d.seats)
+                local prev = rec.prev
+                local summon = 0
+                if type(prev) == "table" then
+                    if seats and prev.seats and seats < prev.seats and (prev.seats - seats) <= 4 then
+                        summon = prev.seats - seats
+                    elseif not seats and prev.state == "busy" and d.state == "open" then
+                        summon = 1
+                    end
+                end
+                if summon > 0 then
+                    local price = tonumber(rec.lastPrice) or 0
+                    local gold = summon * price
+                    if not dd then
+                        dd = { secs = 0, open = 0, summons = 0, gold = 0 }
+                        rec.days[dayKey] = dd
+                    end
+                    rec.summonTotal = (tonumber(rec.summonTotal) or 0) + summon
+                    rec.goldTotal = (tonumber(rec.goldTotal) or 0) + gold
+                    dd.summons = (tonumber(dd.summons) or 0) + summon
+                    dd.gold = (tonumber(dd.gold) or 0) + gold
+                    -- per hour of this driver (14 days kept) + per place per hour
+                    local hk = floor(nowE / 3600)
+                    rec.hours = type(rec.hours) == "table" and rec.hours or {}
+                    local hb = rec.hours[hk]
+                    if type(hb) ~= "table" then hb = { summons = 0, gold = 0 }; rec.hours[hk] = hb end
+                    hb.summons = (tonumber(hb.summons) or 0) + summon
+                    hb.gold = (tonumber(hb.gold) or 0) + gold
+                    if rec.lastPlace and rec.lastPlace ~= "" then
+                        tr.placeHour = type(tr.placeHour) == "table" and tr.placeHour or {}
+                        local pp = tr.placeHour[rec.lastPlace]
+                        if type(pp) ~= "table" then pp = {}; tr.placeHour[rec.lastPlace] = pp end
+                        local pb = pp[hk]
+                        if type(pb) ~= "table" then pb = { summons = 0, gold = 0 }; pp[hk] = pb end
+                        pb.summons = (tonumber(pb.summons) or 0) + summon
+                        pb.gold = (tonumber(pb.gold) or 0) + gold
+                    end
+                    -- queue event for rider tracker
+                    Live._summons = type(Live._summons) == "table" and Live._summons or {}
+                    Live._summons[#Live._summons + 1] = {
+                        at = nowE, driverKey = k, driver = rec.name,
+                        place = rec.lastPlace, count = summon, price = price, gold = gold,
+                    }
+                end
+                rec.prev = { seats = seats, state = d.state }
+            end
+        end
+
+        -- prune: 14 days of daily history, forget drivers gone 60+ days
+        local dayCut = tonumber(date("%Y%m%d", nowE - 14 * 86400)) or 0
+        local goneCut = nowE - 60 * 86400
+        local hourCut = floor(nowE / 3600) - 14 * 24
+        if type(tr.placeHour) == "table" then
+            for place, pp in pairs(tr.placeHour) do
+                if type(pp) == "table" then
+                    local n = 0
+                    for hk in pairs(pp) do
+                        if type(hk) ~= "number" or hk < hourCut then pp[hk] = nil else n = n + 1 end
+                    end
+                    if n == 0 then tr.placeHour[place] = nil end
+                end
+            end
+        end
+        for k, rec in pairs(tr.drivers) do
+            if type(rec) == "table" then
+                if type(rec.days) == "table" then
+                    for dk in pairs(rec.days) do
+                        if (tonumber(dk) or 0) < dayCut then rec.days[dk] = nil end
+                    end
+                end
+                if type(rec.hours) == "table" then
+                    for hk in pairs(rec.hours) do
+                        if type(hk) ~= "number" or hk < hourCut then rec.hours[hk] = nil end
+                    end
+                end
+                if (tonumber(rec.lastSeen) or 0) < goneCut and (type(rec.days) ~= "table" or next(rec.days) == nil) then
+                    tr.drivers[k] = nil
+                end
+            end
+        end
+    end
+
+    -- Hour-of-day persistence: current hour snapshot is finalized into byHod when the hour rolls.
+    -- track.hod[place][0..23] = { orders, openMax, driversMax, waitingMax, bountyMax, priceSum, priceN, hours }
+    function Live.SampleHod()
+        local tr = Live.Track()
+        local hist = Live.Hist()
+        if not tr or not hist then return end
+        local hour = floor(time() / 3600)
+        if type(tr.hod) ~= "table" then tr.hod = {} end
+        local cur = tr.cur
+        if type(cur) ~= "table" or tonumber(cur.hour) ~= hour then
+            if type(cur) == "table" and type(cur.places) == "table" and tonumber(cur.hour) then
+                local ph = tonumber(cur.hour)
+                local hod = tonumber(date("%H", ph * 3600)) or 0
+                for place, b in pairs(cur.places) do
+                    if type(b) == "table" then
+                        local p = tr.hod[place]
+                        if not p then p = {}; tr.hod[place] = p end
+                        local a = p[hod]
+                        if not a then
+                            a = { orders = 0, openMax = 0, driversMax = 0, waitingMax = 0,
+                                  bountyMax = 0, priceSum = 0, priceN = 0, hours = 0 }
+                            p[hod] = a
+                        end
+                        a.orders = (tonumber(a.orders) or 0) + (tonumber(b.orders) or 0)
+                        a.hours = (tonumber(a.hours) or 0) + 1
+                        a.openMax = Max(tonumber(a.openMax) or 0, tonumber(b.open) or 0)
+                        a.driversMax = Max(tonumber(a.driversMax) or 0, tonumber(b.drivers) or 0)
+                        a.waitingMax = Max(tonumber(a.waitingMax) or 0, tonumber(b.waiting) or 0)
+                        a.bountyMax = Max(tonumber(a.bountyMax) or 0, tonumber(b.bounty) or 0)
+                        if tonumber(b.price) then
+                            a.priceSum = (tonumber(a.priceSum) or 0) + tonumber(b.price)
+                            a.priceN = (tonumber(a.priceN) or 0) + 1
+                        end
+                    end
+                end
+            end
+            cur = { hour = hour, places = {} }
+            tr.cur = cur
+        end
+        for place, p in pairs(hist.places) do
+            local b = type(p) == "table" and type(p.hours) == "table" and p.hours[hour]
+            if type(b) == "table" then
+                cur.places[place] = {
+                    orders = tonumber(b.orders) or 0,
+                    open = tonumber(b.open) or 0,
+                    drivers = tonumber(b.drivers) or 0,
+                    waiting = tonumber(b.waiting) or 0,
+                    bounty = tonumber(b.bounty) or 0,
+                    price = tonumber(b.price),
+                    asked = tonumber(b.asked) or 0,
+                }
+            end
+        end
+        -- cap stored places (drop the ones with the fewest observed orders)
+        local n = 0
+        for _ in pairs(tr.hod) do n = n + 1 end
+        if n > 120 then
+            local order = {}
+            for place, p in pairs(tr.hod) do
+                local o = 0
+                for _, a in pairs(p) do o = o + (tonumber(a.orders) or 0) end
+                order[#order + 1] = { place = place, orders = o }
+            end
+            table.sort(order, function(x, y) return x.orders < y.orders end)
+            for i = 1, n - 100 do tr.hod[order[i].place] = nil end
+        end
+    end
+
+    -- Player gold snapshots (current money, hourly closing, daily range)
+    function Live.SampleMoney()
+        local tr = Live.Track()
+        if not tr or type(GetMoney) ~= "function" then return end
+        local ok, copper = pcall(GetMoney)
+        if not ok or type(copper) ~= "number" then return end
+        local nowE = time()
+        local dayKey = date("%Y%m%d", nowE)
+        local hourKey = floor(nowE / 3600)
+        local m = tr.money
+        m.last = copper
+        m.updated = nowE
+        m.hours[hourKey] = copper
+        local d = m.days[dayKey]
+        if not d then
+            d = { first = copper, last = copper, lo = copper, hi = copper }
+            m.days[dayKey] = d
+        end
+        d.last = copper
+        if not d.lo or copper < d.lo then d.lo = copper end
+        if not d.hi or copper > d.hi then d.hi = copper end
+        local hourCut = hourKey - 14 * 24
+        for h in pairs(m.hours) do
+            if type(h) ~= "number" or h < hourCut then m.hours[h] = nil end
+        end
+        local dayCut = (tonumber(date("%Y%m%d", nowE - 30 * 86400)) or 0) - 1
+        for dk in pairs(m.days) do
+            if (tonumber(dk) or 0) < dayCut then m.days[dk] = nil end
+        end
+    end
+
+    -- Exact own-driver numbers from Wuber's drive log, when available
+    function Live.SelfDrive()
+        local W = WuberW()
+        local out = {}
+        local DR = type(W) == "table" and W.Drive or nil
+        if type(DR) == "table" then
+            if type(DR.Stats) == "function" then
+                local ok, life, sess = pcall(DR.Stats)
+                if ok then out.life, out.sess = life, sess end
+            end
+            if type(DR.LogTotals) == "function" then
+                local since = 0
+                if type(DR.DayStart) == "function" then
+                    local ok, d = pcall(DR.DayStart)
+                    if ok and tonumber(d) then since = tonumber(d) end
+                end
+                local ok, tot = pcall(DR.LogTotals, since)
+                if ok and type(tot) == "table" then out.today = tot end
+            end
+        end
+        return out
+    end
+
+    -- ---------------------------------------------------------- helpers
+    local function fmtMoney(c)
+        c = floor(tonumber(c) or 0)
+        local neg = c < 0
+        if neg then c = -c end
+        local g = floor(c / 10000)
+        local s = floor((c % 10000) / 100)
+        local cc = c % 100
+        local out
+        if g > 0 then out = string.format("%dg %ds", g, s)
+        elseif s > 0 then out = string.format("%ds %dc", s, cc)
+        else out = string.format("%dc", cc) end
+        return (neg and "-" or "") .. out
+    end
+
+    -- ---------------------------------------------------------- CREW
+    local CREW_COLS = {
+        { key = "name",     label = "Driver",   w = 116, tip = "Driver name." },
+        { key = "location", label = "Location", w = 134, tip = "Last known location where this driver was seen." },
+        { key = "state",    label = "St",       w = 42,  tip = "State: open (violet), busy (gold), paused (grey), offline." },
+        { key = "price",    label = "Price",    w = 62,  tip = "Last fare seen for this driver." },
+        { key = "sumHour",  label = "S/h",      w = 46,  tip = "S/h = summons this hour, recorded by WuberAbuse." },
+        { key = "uptime",   label = "Up",       w = 54,  tip = "Up = tracked uptime (total time this driver was seen online)." },
+        { key = "summons",  label = "Sum",      w = 40,  tip = "Sum = total summons recorded for this driver." },
+        { key = "gold",     label = "Gold",     w = 84,  tip = "Gold = total recorded earnings of this driver." },
+        { key = "seen",     label = "Seen",     w = 42,  tip = "Seen = how long ago this driver was last heard." },
+    }
+
+    local Crew = { sort = "gold", asc = false, sel = nil, rows = {}, lastRefresh = 0 }
+    WA.Crew = Crew
+
+    function Crew.Build()
+        local W = WuberW()
+        local tr = Live.Track()
+        local dayKey = date("%Y%m%d", time())
+        local hourKey = floor(time() / 3600)
+        local now = GetTime()
+        local online = {}
+        if W and type(W.drivers) == "table" then
+            for key, d in pairs(W.drivers) do
+                if type(d) == "table" and type(d.name) == "string" then
+                    local k = d.key or key
+                    online[k] = {
+                        name = d.name,
+                        dest = type(d.dest) == "string" and d.dest or "?",
+                        state = type(d.state) == "string" and d.state or "?",
+                        price = Live.PriceOf(W, d),
+                        queue = (tonumber(d.ahead) or 0) + (tonumber(d.queue) or 0),
+                        ago = tonumber(d.heard) and Max(0, now - d.heard) or nil,
+                    }
+                end
+            end
+        end
+        local keys, seen = {}, {}
+        if tr then
+            for k in pairs(tr.drivers) do keys[#keys + 1] = k; seen[k] = true end
+        end
+        for k in pairs(online) do
+            if not seen[k] then keys[#keys + 1] = k; seen[k] = true end
+        end
+        local rows = {}
+        local onlineN, tGold, tSum, tSec, dGold, dSum, dSec = 0, 0, 0, 0, 0, 0, 0
+        for _, k in ipairs(keys) do
+            local rec = (tr and tr.drivers[k]) or {}
+            local od = online[k]
+            local dd = type(rec.days) == "table" and rec.days[dayKey] or nil
+            local hb = type(rec.hours) == "table" and rec.hours[hourKey] or nil
+            local hCount = 0
+            if type(rec.hours) == "table" then
+                for _ in pairs(rec.hours) do hCount = hCount + 1 end
+            end
+            local row = {
+                key = k,
+                name = (od and od.name) or rec.name or tostring(k),
+                dest = (od and od.dest) or rec.lastPlace or "-",
+                state = (od and od.state) or "offline",
+                price = (od and od.price) or (tonumber(rec.lastPrice) or 0),
+                queue = od and od.queue or 0,
+                ago = od and od.ago or nil,
+                todaySecs = dd and (tonumber(dd.secs) or 0) or 0,
+                todaySummons = dd and (tonumber(dd.summons) or 0) or 0,
+                todayGold = dd and (tonumber(dd.gold) or 0) or 0,
+                totalSecs = tonumber(rec.secs) or 0,
+                totalSummons = tonumber(rec.summonTotal) or 0,
+                totalGold = tonumber(rec.goldTotal) or 0,
+                hourSummons = hb and (tonumber(hb.summons) or 0) or 0,
+                hourGold = hb and (tonumber(hb.gold) or 0) or 0,
+                trackedHours = hCount,
+                rec = rec,
+                online = od ~= nil,
+            }
+            rows[#rows + 1] = row
+            if row.online then onlineN = onlineN + 1 end
+            tGold, tSum, tSec = tGold + row.totalGold, tSum + row.totalSummons, tSec + row.totalSecs
+            dGold, dSum, dSec = dGold + row.todayGold, dSum + row.todaySummons, dSec + row.todaySecs
+        end
+        local sortKey = Crew.sort
+        local function val(r)
+            if sortKey == "name" then return strlower(r.name)
+            elseif sortKey == "location" then return strlower(r.dest)
+            elseif sortKey == "state" then return STATE_RANK[r.state] or 4
+            elseif sortKey == "price" then return r.price
+            elseif sortKey == "sumHour" then return r.hourSummons
+            elseif sortKey == "uptime" then return r.totalSecs
+            elseif sortKey == "summons" then return r.totalSummons
+            elseif sortKey == "seen" then return r.ago or 1e12
+            end
+            return r.totalGold
+        end
+        local asc = Crew.asc
+        table.sort(rows, function(a, b)
+            local va, vb = val(a), val(b)
+            if va == vb then return strlower(a.name) < strlower(b.name) end
+            if asc then return va < vb end
+            return va > vb
+        end)
+        Crew.rows = rows
+        Crew.total = { online = onlineN, gold = tGold, summons = tSum, secs = tSec,
+                       dGold = dGold, dSummons = dSum, dSecs = dSec }
+        local okSel = false
+        for _, r in ipairs(rows) do if r.key == Crew.sel then okSel = true break end end
+        if not okSel then Crew.sel = rows[1] and rows[1].key or nil end
+        local selRow
+        for _, r in ipairs(rows) do if r.key == Crew.sel then selRow = r break end end
+        Crew.selRow = selRow
+    end
+
+    local crewPage, crewTop, crewGrid, crewInfo, crewGraph, crewGraphLbl, crewTitle
+
+    do
+        local p = NewPage("Crew")
+        crewPage = p
+        crewTop = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        crewTop:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -2)
+        Tip(crewTop, "Crew overview", "Tracked drivers, how many are online, gold/summons/uptime today and all-time.")
+        crewTitle = NewLabel(p, "DRIVERS TRACKED  |  S/h = summons this hour  |  totals = all recorded  |  est. gold/summons  |  click header to sort, row for chart", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        crewTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -24)
+        Tip(crewTitle, "Drivers tracked", "S/h and G/h are for the current hour. Total columns cover everything recorded. Click a column header to sort, click a row to draw that driver's 14-day gold chart. Hover any column name for its meaning.")
+        crewGrid = MakeGrid(p, CREW_COLS, 7, nil, function(key)
+            Crew.sel = key
+            Crew.lastRefresh = 0
+        end)
+        AddHeader(crewGrid, function(key)
+            if Crew.sort == key then Crew.asc = not Crew.asc else
+                Crew.sort = key
+                Crew.asc = (key == "name" or key == "location" or key == "state" or key == "price" or key == "seen")
+            end
+            Crew.lastRefresh = 0
+        end)
+        crewInfo = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        crewInfo:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -190)
+        crewGraphLbl = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        crewGraphLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -212)
+        crewGraph = MakeChart(p, 160, 620, { fmt = "coin", name = "Gold per day", color = TC.gold })
+
+        p.layout = function(w, h)
+            local inner = math.max(200, floor(w - 28))
+            crewTop:SetWidth(inner); crewTitle:SetWidth(inner)
+            crewGrid:Layout(14, -44, inner, 7)
+            local infoY = crewGrid.bottomY - 8
+            crewInfo:ClearAllPoints(); crewInfo:SetPoint("TOPLEFT", p, "TOPLEFT", 14, infoY); crewInfo:SetWidth(inner)
+            crewGraphLbl:ClearAllPoints(); crewGraphLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, infoY - 22); crewGraphLbl:SetWidth(inner)
+            local chartY = infoY - 44
+            crewGraph:ClearAllPoints(); crewGraph:SetPoint("TOPLEFT", p, "TOPLEFT", 14, chartY)
+            crewGraph:Resize(inner, math.max(100, h + chartY - 8))
+        end
+        Crew.Refresh = function()
+            if not crewPage or not crewPage:IsShown() then return end
+            local t = GetTime()
+            if Crew.lastRefresh and t - Crew.lastRefresh < 1.5 then return end
+            Crew.lastRefresh = t
+            Crew.Build()
+
+            for i, c in ipairs(CREW_COLS) do
+                local h = crewGrid.headers[i]
+                local active = Crew.sort == c.key
+                h.fs:SetText(c.label .. (active and (Crew.asc and " ^" or " v") or ""))
+                h.fs:SetTextColor(active and TC.gold[1] or TC.muted[1], active and TC.gold[2] or TC.muted[2], active and TC.gold[3] or TC.muted[3])
+            end
+
+            local used = 0
+            for i = 1, #Crew.rows do
+                local e = Crew.rows[i]
+                local row = GridRow(crewGrid, i)
+                row.value = e.key
+                row:SetPoint("TOPLEFT", crewGrid.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+                local sel = Crew.sel == e.key
+                row.fs[1]:SetText((sel and "|cffF9C53E> " or "") .. e.name)
+                row.fs[2]:SetText(e.dest)
+                row.fs[3]:SetText(e.online and stateText(e.state) or "|cff6F6990offline|r")
+                row.fs[4]:SetText(fmtCoin(e.price))
+                row.fs[5]:SetText((e.hourSummons or 0) > 0 and tostring(e.hourSummons) or "-")
+                row.fs[6]:SetText(Live.FmtDur(e.totalSecs))
+                row.fs[7]:SetText(tostring(e.totalSummons or 0))
+                row.fs[8]:SetText((e.totalGold or 0) > 0 and fmtCoin(e.totalGold) or "-")
+                row.fs[9]:SetText(e.online and fmtAgo(e.ago) or "-")
+                row:Show()
+                used = i
+            end
+            for i = used + 1, #crewGrid.rows do crewGrid.rows[i]:Hide() end
+            crewGrid.child:SetHeight(Max(1, used * GRID_ROW_H))
+
+            local tot = Crew.total or {}
+            crewTop.fs:SetFormattedText(
+                "Tracked drivers: |cffF9C53E%d|r | online: |cff33E07A%d|r | today: %s, %d summons, up %s | all-time: %s, %d summons, up %s",
+                #Crew.rows, tot.online or 0,
+                fmtMoney(tot.dGold or 0), tot.dSummons or 0, Live.FmtDur(tot.dSecs or 0),
+                fmtMoney(tot.gold or 0), tot.summons or 0, Live.FmtDur(tot.secs or 0))
+
+            local selRow = Crew.selRow
+            if selRow then
+                local topPlace, topSec = "-", 0
+                if type(selRow.rec.places) == "table" then
+                    for pl, sc in pairs(selRow.rec.places) do
+                        local n = tonumber(sc) or 0
+                        if n > topSec then topPlace, topSec = pl, n end
+                    end
+                end
+                local avgPerH = selRow.trackedHours > 0 and (selRow.totalSummons / selRow.trackedHours) or 0
+                crewInfo.fs:SetFormattedText(
+                    "%s: %s, %d sum, up %s | today %s, %d sum | this hr %d sum / %s | avg %.1f sum/h | top: %s",
+                    selRow.name, fmtCoin(selRow.totalGold), selRow.totalSummons, Live.FmtDur(selRow.totalSecs),
+                    fmtCoin(selRow.todayGold), selRow.todaySummons,
+                    selRow.hourSummons or 0, fmtCoin(selRow.hourGold or 0), avgPerH, topPlace)
+                crewGraphLbl.fs:SetFormattedText("GOLD PER DAY (est, last 14 days) - %s", selRow.name)
+                local series = {}
+                local nowE = time()
+                for i = 14, 1, -1 do
+                    local t2 = nowE - (i - 1) * 86400
+                    local dk = date("%Y%m%d", t2)
+                    local dd = type(selRow.rec.days) == "table" and selRow.rec.days[dk] or nil
+                    local gv = dd and (tonumber(dd.gold) or 0) or 0
+                    series[#series + 1] = {
+                        v = gv,
+                        label = date("%d", t2),
+                        tip = string.format("%s: %s (est), %d summons, up %s%s",
+                            date("%d %b", t2), fmtCoin(gv), dd and (tonumber(dd.summons) or 0) or 0,
+                            Live.FmtDur(dd and dd.secs or 0),
+                            dd and dd.place and (" @ " .. dd.place) or ""),
+                    }
+                end
+                DrawBars(crewGraph, series, "Gold per day", "coin")
+            else
+                crewInfo.fs:SetText("No drivers tracked yet - Wuber beacons are sampled every 5s.")
+                crewGraphLbl.fs:SetText("GOLD PER DAY (est, last 14 days)")
+                DrawBars(crewGraph, {}, "Gold per day", "coin")
+            end
+        end
+    end
+
+    -- ---------------------------------------------------------- SPOTS
+    local SPOT_COLS = {
+        { key = "place",    label = "Place",     w = 214, tip = "Location / destination. The selected row drives the 24h curve below." },
+        { key = "open",     label = "Open",      w = 44,  tip = "Open: drivers currently free at this place." },
+        { key = "waiting",  label = "Wait",      w = 44,  tip = "Wait: customers currently waiting for a summon at this place." },
+        { key = "orders",   label = "Ask/h",     w = 50,  tip = "Ask/h: summon requests heard at this place in the last hour." },
+        { key = "bestHour", label = "Best hr",   w = 54,  tip = "Best hr: the hour of day (00:00-23:00) with the highest estimated gold per hour." },
+        { key = "bestGold", label = "Best g/h",  w = 96,  tip = "Best g/h: highest estimated gold per hour across all hours of the day." },
+        { key = "curGold",  label = "Est g/h",   w = 108, tip = "Est g/h: estimated gold per hour right now = demand/h x fare / open drivers." },
+    }
+
+    local Spots = { sort = "curGold", asc = false, sel = nil, rows = {}, lastRefresh = 0 }
+    WA.Spots = Spots
+
+    function Spots.Build()
+        if #Live.places == 0 then Live.Build() end
+        local tr = Live.Track()
+        local hist = Live.Hist()
+        local hourNow = floor(time() / 3600)
+        local hodNow = tonumber(date("%H", time())) or 0
+        local live = {}
+        for i = 1, #Live.places do live[Live.places[i].place] = Live.places[i] end
+        local names, seen = {}, {}
+        if hist and type(hist.places) == "table" then
+            for p in pairs(hist.places) do
+                if not seen[p] then seen[p] = true; names[#names + 1] = p end
+            end
+        end
+        if tr and type(tr.hod) == "table" then
+            for p in pairs(tr.hod) do
+                if not seen[p] then seen[p] = true; names[#names + 1] = p end
+            end
+        end
+        if tr and type(tr.cur) == "table" and type(tr.cur.places) == "table" then
+            for p in pairs(tr.cur.places) do
+                if not seen[p] then seen[p] = true; names[#names + 1] = p end
+            end
+        end
+        for p in pairs(live) do
+            if not seen[p] then seen[p] = true; names[#names + 1] = p end
+        end
+
+        local curHod = nil
+        local cb = nil
+        if tr and type(tr.cur) == "table" and tonumber(tr.cur.hour) then
+            curHod = tonumber(date("%H", tonumber(tr.cur.hour) * 3600)) or 0
+        end
+        local curPlaces = (tr and type(tr.cur) == "table" and type(tr.cur.places) == "table") and tr.cur.places or {}
+
+        local rows = {}
+        for _, place in ipairs(names) do
+            local base = (tr and type(tr.hod) == "table" and tr.hod[place]) or {}
+            local cplace = curPlaces[place]
+            local lv = live[place]
+            local liveOpen = lv and lv.open or 0
+            local liveWait = lv and lv.waiting or 0
+            local liveBounty = lv and lv.bountyRiders or 0
+            local liveAsk = lv and lv.askedHour or 0
+            local livePrice = lv and (tonumber(lv.mid) or tonumber(lv.lo)) or 0
+
+            local perHour = {}
+            local bestH, bestG = nil, 0
+            for h = 0, 23 do
+                local a = base[h]
+                local isCur = (curHod == h) and cplace ~= nil
+                local est = 0
+                if a or isCur then
+                    local orders = ((a and tonumber(a.orders)) or 0) + (isCur and (tonumber(cplace.orders) or 0) or 0)
+                    local hours = ((a and tonumber(a.hours)) or 0) + (isCur and 1 or 0)
+                    if orders > 0 and hours > 0 then
+                        local ordersH = orders / hours
+                        local wmax = Max((a and tonumber(a.waitingMax)) or 0, (isCur and tonumber(cplace.waiting)) or 0)
+                        local bmax = Max((a and tonumber(a.bountyMax)) or 0, (isCur and tonumber(cplace.bounty)) or 0)
+                        local demand = Max(ordersH, Max(wmax, bmax))
+                        local comp = Max((a and tonumber(a.openMax)) or 0, (a and tonumber(a.driversMax)) or 0)
+                        if isCur then
+                            comp = Max(comp, (tonumber(cplace.open) or 0) + (tonumber(cplace.drivers) or 0))
+                        end
+                        comp = Max(1, comp)
+                        local psum = (a and tonumber(a.priceSum)) or 0
+                        local pn = (a and tonumber(a.priceN)) or 0
+                        if isCur and tonumber(cplace.price) then
+                            psum = psum + tonumber(cplace.price)
+                            pn = pn + 1
+                        end
+                        local price = pn > 0 and (psum / pn) or livePrice
+                        if price and price > 0 then est = demand * price / comp end
+                    end
+                end
+                perHour[h] = est
+                if est > bestG then bestG, bestH = est, h end
+            end
+
+            local curEst = perHour[hodNow] or 0
+            if curEst <= 0 and liveAsk > 0 and livePrice > 0 then
+                curEst = liveAsk * livePrice / Max(1, liveOpen)
+            end
+            local score = curEst
+            if liveOpen == 0 and (liveWait + liveBounty) > 0 and livePrice > 0 then
+                local burst = (liveWait + liveBounty) * livePrice
+                if burst > score then score = burst end
+            end
+
+            rows[#rows + 1] = {
+                place = place,
+                open = liveOpen,
+                waiting = liveWait,
+                bounty = liveBounty,
+                askedHour = liveAsk,
+                price = livePrice,
+                perHour = perHour,
+                bestHour = bestH,
+                bestGold = bestG,
+                curGold = curEst,
+                score = score,
+            }
+        end
+
+        local sortKey = Spots.sort
+        local function val(r)
+            if sortKey == "place" then return strlower(r.place)
+            elseif sortKey == "open" then return r.open
+            elseif sortKey == "waiting" then return r.waiting
+            elseif sortKey == "orders" then return r.askedHour
+            elseif sortKey == "bestHour" then return r.bestHour or 99
+            elseif sortKey == "bestGold" then return r.bestGold
+            end
+            return r.curGold
+        end
+        local asc = Spots.asc
+        table.sort(rows, function(a, b)
+            local va, vb = val(a), val(b)
+            if va == vb then
+                if a.score == b.score then return a.place < b.place end
+                return a.score > b.score
+            end
+            if asc then return va < vb end
+            return va > vb
+        end)
+        Spots.rows = rows
+        local found = false
+        for _, r in ipairs(rows) do if r.place == Spots.sel then found = true break end end
+        if not found then Spots.sel = rows[1] and rows[1].place or nil end
+        local selRow
+        for _, r in ipairs(rows) do if r.place == Spots.sel then selRow = r break end end
+        Spots.selRow = selRow
+    end
+
+    local spotsPage, spotsTitle, spotsGrid, spotsGraphLbl, spotsGraph, spotsGoldTop, spotsGoldChart, spotsGoldLbl, goldNote
+
+    do
+        local p = NewPage("Spots")
+        spotsPage = p
+        spotsTitle = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        spotsTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -2)
+        Tip(spotsTitle, "Best spots", "Estimated gold per hour = demand/h x fare / open drivers. Click a column header to sort; click a row to draw its 24h gold/hour curve below. Hover short column names for their meaning.")
+        spotsGrid = MakeGrid(p, SPOT_COLS, 5, nil, function(key)
+            Spots.sel = key
+            Spots.lastRefresh = 0
+        end)
+        AddHeader(spotsGrid, function(key)
+            if Spots.sort == key then Spots.asc = not Spots.asc else
+                Spots.sort = key
+                Spots.asc = (key == "place")
+            end
+            Spots.lastRefresh = 0
+        end)
+        spotsGraphLbl = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        spotsGraphLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -150)
+        spotsGraph = MakeChart(p, 160, 620, { fmt = "coin", name = "Est gold/hr", color = TC.accent })
+        spotsGoldTop = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        spotsGoldTop:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -328)
+        Tip(spotsGoldTop, "Your gold", "Your current gold, today's net change, and Wuber's lifetime / session / today drive totals.")
+        spotsGoldLbl = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        spotsGoldLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -350)
+        spotsGoldChart = MakeChart(p, 120, 620, { fmt = "coin", name = "Your gold", color = TC.green })
+        goldNote = NewLabel(p, "gold curve = net change per day (last 14 days) from your money snapshots; hover any point for details", TC.off[1], TC.off[2], TC.off[3], FONT_SMALL)
+        goldNote:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -470)
+        Tip(goldNote, "Your gold", "Daily net change of your own gold, built from money snapshots (PLAYER_MONEY + every 60s). Hover points on the chart for the day range.")
+
+        p.layout = function(w, h)
+            local inner = math.max(200, floor(w - 28))
+            spotsTitle:SetWidth(inner)
+            spotsGrid:Layout(14, -22, inner, 5)
+            local lblY = spotsGrid.bottomY - 6
+            spotsGraphLbl:ClearAllPoints(); spotsGraphLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, lblY); spotsGraphLbl:SetWidth(inner)
+            local c1Y = lblY - 22
+            local total = math.max(200, h + c1Y - 68)
+            local h1 = math.max(100, floor(total * 0.57))
+            local h2 = math.max(90, total - h1)
+            spotsGraph:ClearAllPoints(); spotsGraph:SetPoint("TOPLEFT", p, "TOPLEFT", 14, c1Y)
+            spotsGraph:Resize(inner, h1)
+            local y2 = c1Y - h1 - 8
+            spotsGoldTop:ClearAllPoints(); spotsGoldTop:SetPoint("TOPLEFT", p, "TOPLEFT", 14, y2); spotsGoldTop:SetWidth(inner)
+            local gy = y2 - 18 - 2
+            spotsGoldLbl:ClearAllPoints(); spotsGoldLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, gy); spotsGoldLbl:SetWidth(inner)
+            local c2Y = gy - 20
+            spotsGoldChart:ClearAllPoints(); spotsGoldChart:SetPoint("TOPLEFT", p, "TOPLEFT", 14, c2Y)
+            spotsGoldChart:Resize(inner, h2)
+            local noteY = c2Y - h2 - 4
+            goldNote:ClearAllPoints(); goldNote:SetPoint("TOPLEFT", p, "TOPLEFT", 14, noteY); goldNote:SetWidth(inner)
+        end
+        Spots.Refresh = function()
+            if not spotsPage or not spotsPage:IsShown() then return end
+            local t = GetTime()
+            if Spots.lastRefresh and t - Spots.lastRefresh < 1.5 then return end
+            Spots.lastRefresh = t
+            Spots.Build()
+
+            spotsTitle.fs:SetText("BEST SPOTS  (est gold/h = demand/h x fare / open drivers; click header to sort, row for 24h curve)")
+
+            for i, c in ipairs(SPOT_COLS) do
+                local h = spotsGrid.headers[i]
+                local active = Spots.sort == c.key
+                h.fs:SetText(c.label .. (active and (Spots.asc and " ^" or " v") or ""))
+                h.fs:SetTextColor(active and TC.gold[1] or TC.muted[1], active and TC.gold[2] or TC.muted[2], active and TC.gold[3] or TC.muted[3])
+            end
+
+            local used = 0
+            for i = 1, #Spots.rows do
+                local e = Spots.rows[i]
+                local row = GridRow(spotsGrid, i)
+                row.value = e.place
+                row:SetPoint("TOPLEFT", spotsGrid.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+                local sel = Spots.sel == e.place
+                row.fs[1]:SetText((sel and "|cffF9C53E> " or "") .. e.place)
+                row.fs[2]:SetText(tostring(e.open or 0))
+                row.fs[3]:SetText(tostring(e.waiting or 0))
+                row.fs[4]:SetText(tostring(e.askedHour or 0))
+                row.fs[5]:SetText(e.bestHour and string.format("%02d:00", e.bestHour) or "-")
+                row.fs[6]:SetText((e.bestGold or 0) > 0 and fmtCoin(e.bestGold) or "-")
+                row.fs[7]:SetText((e.curGold or 0) > 0 and fmtCoin(e.curGold) or "-")
+                row:Show()
+                used = i
+            end
+            for i = used + 1, #spotsGrid.rows do spotsGrid.rows[i]:Hide() end
+            spotsGrid.child:SetHeight(Max(1, used * GRID_ROW_H))
+
+            local selRow = Spots.selRow
+            if selRow then
+                local top = {}
+                for h = 0, 23 do top[#top + 1] = { h = h, v = selRow.perHour[h] or 0 } end
+                table.sort(top, function(a, b)
+                    if a.v == b.v then return a.h < b.h end
+                    return a.v > b.v
+                end)
+                local bestParts = {}
+                for i = 1, 3 do
+                    local e = top[i]
+                    if e and e.v > 0 then
+                        bestParts[#bestParts + 1] = string.format("%02d:00 (%s/h)", e.h, fmtCoin(e.v))
+                    end
+                end
+                spotsGraphLbl.fs:SetFormattedText(
+                    "EST GOLD/HOUR BY TIME OF DAY - %s | best: %s",
+                    selRow.place, #bestParts > 0 and table.concat(bestParts, ", ") or "no hour data yet")
+                local series = {}
+                for h = 0, 23 do
+                    local v = selRow.perHour[h] or 0
+                    series[#series + 1] = {
+                        v = v,
+                        label = string.format("%02d", h),
+                        tip = string.format("%02d:00 - %02d:00: %s/h (est)", h, h + 1, fmtCoin(v)),
+                    }
+                end
+                DrawBars(spotsGraph, series, "Est gold/hr", "coin")
+            else
+                spotsGraphLbl.fs:SetText("EST GOLD/HOUR BY TIME OF DAY")
+                DrawBars(spotsGraph, {}, "Est gold/hr", "coin")
+            end
+
+            -- your gold
+            local tr = Live.Track()
+            local m = tr and tr.money or {}
+            local money = (type(GetMoney) == "function") and select(2, pcall(GetMoney)) or m.last or 0
+            local dayKey = date("%Y%m%d", time())
+            local d = type(m.days) == "table" and m.days[dayKey] or nil
+            local todayDelta = d and ((tonumber(d.last) or 0) - (tonumber(d.first) or 0)) or 0
+            local self = Live.SelfDrive()
+            local parts = {}
+            parts[#parts + 1] = string.format("Your gold: |cffF9C53E%s|r (today %s%s|r)",
+                fmtMoney(money), todayDelta >= 0 and "|cff33E07A+" or "|cffFF5C7A", fmtMoney(todayDelta))
+            if self.life then
+                parts[#parts + 1] = string.format("Wuber lifetime: %s (%d rides)", fmtMoney(self.life.copper), tonumber(self.life.rides) or 0)
+            end
+            if self.sess then
+                parts[#parts + 1] = string.format("session: %s (%d rides)", fmtMoney(self.sess.copper), tonumber(self.sess.rides) or 0)
+            end
+            if self.today then
+                parts[#parts + 1] = string.format("today: %s (%d rides)", fmtMoney(self.today.copper), tonumber(self.today.rides) or 0)
+            end
+            spotsGoldTop.fs:SetText(table.concat(parts, " | "))
+            spotsGoldLbl.fs:SetText("YOUR GOLD - DAILY NET CHANGE (last 14 days)")
+
+            local gseries = {}
+            local nowE = time()
+            for i = 14, 1, -1 do
+                local t2 = nowE - (i - 1) * 86400
+                local dk = date("%Y%m%d", t2)
+                local dd = type(m.days) == "table" and m.days[dk] or nil
+                local delta = dd and ((tonumber(dd.last) or 0) - (tonumber(dd.first) or 0)) or 0
+                gseries[#gseries + 1] = {
+                    v = delta > 0 and delta or 0,
+                    label = date("%d", t2),
+                    tip = string.format("%s: net %s | range %s - %s",
+                        date("%d %b", t2), fmtMoney(delta),
+                        fmtMoney(dd and dd.lo or 0), fmtMoney(dd and dd.hi or 0)),
+                }
+            end
+            DrawBars(spotsGoldChart, gseries, "Your gold", "coin")
+        end
+    end
+
+    -- ---------------------------------------------------------- CUSTOMERS (live queue + paid history)
+    -- Read-only polling of Wuber's driver queue (W.Drive.customers) and incoming requests
+    -- (W.incoming). No W.Listen: Wuber's event paths stay untainted. A customer stays on
+    -- the live list while he waits/is summoned; when the trade completes (state paid/done)
+    -- he moves to history with the gold the driver earned, and off the live list.
+    local CUST_STATUS = {
+        requested = "requested", accepted = "accepted", lead = "asking",
+        queued = "queued", invited = "invited", joined = "joined",
+        summoning = "summoning", waiting = "summoned", arrived = "arrived",
+        paid = "paid", done = "done",
+    }
+
+    local function custPlayerName()
+        local p = WA.PlayerInfo and WA.PlayerInfo()
+        return p and p.name or "me"
+    end
+
+    local function custPlaceOf(W, c)
+        local p = c and (c.dest or c.place or c.where)
+        if (type(p) ~= "string" or p == "") and type(W) == "table" and type(W.Char) == "function" then
+            local ok, ch = pcall(W.Char)
+            if ok and type(ch) == "table" and type(ch.dest) == "string" then p = ch.dest end
+        end
+        return (type(p) == "string" and p ~= "" and p) or "-"
+    end
+
+    function Live.SampleCustomers()
+        local tr = Live.Track()
+        if not tr then return end
+        local cust = tr.cust
+        local live, history = cust.live, cust.history
+        local nowE = time()
+        local W = WuberW()
+        local me = custPlayerName()
+        local seen = {}
+
+        local function finish(key, e, status, paid, place, driver)
+            live[key] = nil
+            local gold = floor(tonumber(paid) or 0)
+            local price = floor(tonumber(e and e.price) or 0)
+            local entry = {
+                at = nowE, first = e and e.first or nowE, key = key,
+                name = (e and e.name) or tostring(key),
+                driver = driver or (e and e.driver) or me,
+                place = place or (e and e.place) or "-",
+                status = status or "paid", paid = gold, price = price,
+                wait = Max(0, nowE - (tonumber(e and e.first) or nowE)),
+            }
+            history[#history + 1] = entry
+            while #history > 500 do tremove(history, 1) end
+            -- remember the driver's earning (separate exact counter on the tracked driver)
+            if status == "paid" and type(tr.drivers) == "table" and type(entry.driver) == "string" then
+                local low = strlower(entry.driver)
+                for _, rec in pairs(tr.drivers) do
+                    if type(rec) == "table" and type(rec.name) == "string" and strlower(rec.name) == low then
+                        rec.paidGold = (tonumber(rec.paidGold) or 0) + gold
+                        rec.paidSummons = (tonumber(rec.paidSummons) or 0) + 1
+                        rec.paidAt = nowE
+                        break
+                    end
+                end
+            end
+        end
+
+        local function touch(key, name, status, place, price, paid, driver, source, extra)
+            if type(key) ~= "string" or key == "" or key == "?" then return end
+            seen[key] = true
+            local e = live[key]
+            if not e then
+                e = { key = key, first = nowE, source = source }
+                live[key] = e
+            end
+            e.name = name or e.name or tostring(key)
+            e.status = status or e.status or "requested"
+            e.place = place or e.place or "-"
+            e.price = tonumber(price) or e.price or 0
+            e.paid = tonumber(paid) or e.paid or 0
+            e.driver = driver or e.driver or me
+            e.source = source or e.source or ""
+            e._seen = nowE
+            if extra then for k, v in pairs(extra) do e[k] = v end end
+            e.changed = e.changed or nowE
+        end
+
+        if W then
+            -- 1. own driver queue (the full customer lifecycle)
+            local DR = type(W.Drive) == "table" and W.Drive or nil
+            local customers = DR and type(DR.customers) == "table" and DR.customers or nil
+            if customers then
+                for key, c in pairs(customers) do
+                    if type(c) == "table" and (c.name or c.key) then
+                        local k = tostring(c.key or key)
+                        local st = c.state or "queued"
+                        local paid = tonumber(c.paid) or 0
+                        local price = tonumber(c.price) or 0
+                        local place = custPlaceOf(W, c)
+                        local driver = type(c.caster) == "string" and c.caster ~= "" and c.caster or me
+                        local doneNow = (st == "done") or (st == "paid" and not c.prepaid)
+                        if doneNow then
+                            seen[k] = true
+                            if live[k] then
+                                finish(k, live[k], "paid", paid > 0 and paid or (live[k].paid or 0) > 0 and live[k].paid or price, place, driver)
+                            else
+                                -- completed between polls: still record it once if not already in history
+                                local dup = false
+                                for i = #history, Max(1, #history - 12), -1 do
+                                    local h = history[i]
+                                    if type(h) == "table" and h.key == k and (nowE - (tonumber(h.at) or 0)) < 120 then dup = true break end
+                                end
+                                if not dup then
+                                    finish(k, { name = c.name or k, price = price, first = nowE }, "paid", paid > 0 and paid or price, place, driver)
+                                end
+                            end
+                        elseif not (live[k] and live[k]._doneAt) then
+                            local status = CUST_STATUS[st] or tostring(st)
+                            if st == "paid" and c.prepaid then status = "paid (prepaid)" end
+                            touch(k, c.name or k, status, place, price, paid, driver, "queue", { state = st })
+                        end
+                    end
+                end
+            end
+
+            -- 2. incoming ride requests not yet in the driver queue
+            if type(W.incoming) == "table" then
+                for _, r in ipairs(W.incoming) do
+                    if type(r) == "table" then
+                        local k = tostring(r.buyerKey or r.buyer or r.name or "?")
+                        if k ~= "" and k ~= "?" and not seen[k] and not live[k] then
+                            local status = (r.state == "accepted") and "accepted" or "requested"
+                            touch(k, r.name or k, status, custPlaceOf(W, r), r.price, nil, me, "request")
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 3. entries that vanished from Wuber without a completed trade (left, declined, expired)
+        for k, e in pairs(live) do
+            if type(e) == "table" and not seen[k] then
+                if not e._seen then e._seen = nowE end
+                if nowE - (tonumber(e._seen) or nowE) > 8 then
+                    local st = e.status or "queued"
+                    local outcome = (st == "invited" or st == "queued" or st == "requested" or st == "accepted" or st == "asking") and "left" or "cancelled"
+                    finish(k, e, outcome, 0, e.place, e.driver)
+                end
+            end
+        end
+
+        -- prune customers gone for good from history (keep 30 days)
+        local cut = nowE - 30 * 86400
+        for i = #history, 1, -1 do
+            local h = history[i]
+            if type(h) ~= "table" or (tonumber(h.at) or 0) < cut then tremove(history, i) end
+        end
+    end
+
+    function Live.CustomerList()
+        local tr = Live.Track()
+        local out = {}
+        if not tr then return out end
+        for _, e in pairs(tr.cust.live) do
+            if type(e) == "table" then out[#out + 1] = e end
+        end
+        table.sort(out, function(a, b)
+            local sa, sb = STATE_RANK[a.state or ""] or 9, STATE_RANK[b.state or ""] or 9
+            if (a.first or 0) == (b.first or 0) then return strlower(a.name or "") < strlower(b.name or "") end
+            return (a.first or 0) > (b.first or 0)
+        end)
+        return out
+    end
+
+    local CUST_COLS = {
+        { key = "name",   label = "Customer", w = 118, tip = "Customer name from Wuber's driver queue / incoming requests." },
+        { key = "driver", label = "Driver",   w = 108, tip = "Driver who is serving (or will serve) this customer." },
+        { key = "place",  label = "Place",    w = 122, tip = "Location where the customer is being summoned." },
+        { key = "status", label = "Status",   w = 86,  tip = "Live status: requested -> accepted -> queued -> invited -> joined -> summoning -> summoned -> arrived -> paid." },
+        { key = "price",  label = "Fare",     w = 60,  tip = "Fare (price) agreed for this summon." },
+        { key = "paid",   label = "Paid",     w = 72,  tip = "Paid: gold already received from this customer." },
+        { key = "wait",   label = "Wait",     w = 42,  tip = "Wait: how long this customer has been waiting since the request started." },
+    }
+    local CUSTH_COLS = {
+        { key = "name",   label = "Customer", w = 116, tip = "Customer name." },
+        { key = "driver", label = "Driver",   w = 108, tip = "Driver who earned the gold for this customer." },
+        { key = "place",  label = "Place",    w = 126, tip = "Where the summon took place." },
+        { key = "status", label = "Status",   w = 70,  tip = "Final status: paid (credited to the driver) or cancelled/left." },
+        { key = "paid",   label = "Gold",     w = 82,  tip = "Gold the driver earned from this customer (credited to driver payouts)." },
+        { key = "at",     label = "When",     w = 88,  tip = "When the customer finished (date and time)." },
+    }
+
+    local Customers = { sort = "name", asc = true, lastRefresh = 0, rows = {}, hist = {}, last = {} }
+    WA.Customers = Customers
+
+    local function custStatusText(s)
+        if s == "paid" or s == "done" then return "|cff33E07Apaid|r" end
+        if s == "paid (prepaid)" then return "|cff33E07Apaid (prepaid)|r" end
+        if s == "arrived" then return "|cff33E0CCarrived|r" end
+        if s == "summoned" or s == "summoning" or s == "waiting" then return "|cffA974F5" .. s .. "|r" end
+        if s == "joined" then return "|cffA974F5joined|r" end
+        if s == "invited" then return "|cffF9C53Einvited|r" end
+        if s == "left" or s == "cancelled" then return "|cff8B83AC" .. s .. "|r" end
+        return "|cffF9C53E" .. tostring(s or "") .. "|r"
+    end
+
+    function Customers.Build()
+        Live.SampleCustomers()
+        local tr = Live.Track()
+        local nowE = time()
+        local rows = Live.CustomerList()
+        local sortKey, asc = Customers.sort, Customers.asc
+        local function val(e)
+            if sortKey == "driver" then return strlower(e.driver or "") end
+            if sortKey == "place" then return strlower(e.place or "") end
+            if sortKey == "status" then return strlower(e.status or "") end
+            if sortKey == "price" then return tonumber(e.price) or 0 end
+            if sortKey == "paid" then return tonumber(e.paid) or 0 end
+            if sortKey == "wait" then return -(tonumber(e.first) or 0) end
+            return strlower(e.name or "")
+        end
+        table.sort(rows, function(a, b)
+            local va, vb = val(a), val(b)
+            if va == vb then return strlower(a.name or "") < strlower(b.name or "") end
+            if asc then return va < vb end
+            return va > vb
+        end)
+        Customers.rows = rows
+
+        local hist = {}
+        local dayKey = date("%Y%m%d", nowE)
+        local todayN, todayGold, liveN = 0, 0, #rows
+        local byDriver = {}
+        if tr then
+            for i = #tr.cust.history, 1, -1 do
+                local h = tr.cust.history[i]
+                if type(h) == "table" then
+                    if h.status == "paid" then
+                        if date("%Y%m%d", tonumber(h.at) or nowE) == dayKey then
+                            todayN = todayN + 1
+                            todayGold = todayGold + (tonumber(h.paid) or 0)
+                        end
+                        local d = byDriver[h.driver or "?"]
+                        if not d then d = { n = 0, gold = 0 }; byDriver[h.driver or "?"] = d end
+                        d.n = d.n + 1
+                        d.gold = d.gold + (tonumber(h.paid) or 0)
+                    end
+                    hist[#hist + 1] = h
+                end
+                if #hist >= 60 then break end
+            end
+        end
+        Customers.hist = hist
+        local dparts = {}
+        for dname, d in pairs(byDriver) do
+            dparts[#dparts + 1] = string.format("%s %s (%d)", dname, fmtCoin(d.gold), d.n)
+        end
+        table.sort(dparts)
+        Customers.last = { live = liveN, todayN = todayN, todayGold = todayGold, byDriver = table.concat(dparts, ", ") }
+    end
+
+    local custPage, custTop, custGrid, custInfo, custHistGrid, custNote, custTitle, custHistTitle
+
+    do
+        local p = NewPage("Customers")
+        custPage = p
+        custTop = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        custTop:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -2)
+        Tip(custTop, "Customers overview", "Live customer count, paid customers today (gold + count) and driver payouts (gold + rides).")
+        custTitle = NewLabel(p, "LIVE CUSTOMERS  |  status updates live; on a completed trade the customer leaves this list and stays in history below", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        custTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -24)
+        Tip(custTitle, "Live customers", "Customers Wuber shows to your client (your driver queue + incoming requests). Status updates live. When the trade completes the row moves to Paid / Finished History. Hover any column name for its meaning.")
+        custGrid = MakeGrid(p, CUST_COLS, 6, nil, nil)
+        AddHeader(custGrid, function(key)
+            if Customers.sort == key then Customers.asc = not Customers.asc else
+                Customers.sort = key
+                Customers.asc = (key == "name" or key == "driver" or key == "place" or key == "status")
+            end
+            Customers.lastRefresh = 0
+        end)
+        custInfo = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        custInfo:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -186)
+        custHistTitle = NewLabel(p, "PAID / FINISHED HISTORY  |  customer - driver - place - status - gold - when", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        custHistTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -208)
+        Tip(custHistTitle, "Paid / finished history", "Last 60 finished or cancelled customers. Paid entries credit the driver's payout total shown on the top line and on the Riders tab.")
+        custHistGrid = MakeGrid(p, CUSTH_COLS, 10, nil, nil)
+        AddHeader(custHistGrid, function() end)
+        custNote = NewLabel(p, "history = every finished/cancelled customer with the gold his driver earned; paid entries credit driver payouts", TC.off[1], TC.off[2], TC.off[3], FONT_SMALL)
+        Tip(custNote, "History", "Finished/cancelled customers with the gold the driver earned. Paid entries are credited to the driver's payout summary.")
+
+        p.layout = function(w, h)
+            local inner = math.max(200, floor(w - 28))
+            custTop:SetWidth(inner); custTitle:SetWidth(inner)
+            custGrid:Layout(14, -44, inner, 6)
+            local infoY = custGrid.bottomY - 6
+            custInfo:ClearAllPoints(); custInfo:SetPoint("TOPLEFT", p, "TOPLEFT", 14, infoY); custInfo:SetWidth(inner)
+            local htY = infoY - 22
+            custHistTitle:ClearAllPoints(); custHistTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, htY); custHistTitle:SetWidth(inner)
+            local histY = htY - 20
+            local rows = math.max(2, math.min(14, floor((h + histY - 60) / GRID_ROW_H)))
+            custHistGrid:Layout(14, histY, inner, rows)
+            local noteY = custHistGrid.bottomY - 6
+            custNote:ClearAllPoints(); custNote:SetPoint("TOPLEFT", p, "TOPLEFT", 14, noteY); custNote:SetWidth(inner)
+        end
+        Customers.Refresh = function()
+            if not custPage or not custPage:IsShown() then return end
+            local t = GetTime()
+            if Customers.lastRefresh and t - Customers.lastRefresh < 0.8 then return end
+            Customers.lastRefresh = t
+            Customers.Build()
+
+            for i, c in ipairs(CUST_COLS) do
+                local h = custGrid.headers[i]
+                local active = Customers.sort == c.key
+                h.fs:SetText(c.label .. (active and (Customers.asc and " ^" or " v") or ""))
+                h.fs:SetTextColor(active and TC.gold[1] or TC.muted[1], active and TC.gold[2] or TC.muted[2], active and TC.gold[3] or TC.muted[3])
+            end
+            local used = 0
+            local nowE = time()
+            for i = 1, #Customers.rows do
+                local e = Customers.rows[i]
+                local row = GridRow(custGrid, i)
+                row.value = e.key
+                row:SetPoint("TOPLEFT", custGrid.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+                row.fs[1]:SetText(e.name or "?")
+                row.fs[2]:SetText(e.driver or "-")
+                row.fs[3]:SetText(e.place or "-")
+                row.fs[4]:SetText(custStatusText(e.status))
+                row.fs[5]:SetText(fmtCoin(e.price))
+                row.fs[6]:SetText((tonumber(e.paid) or 0) > 0 and fmtCoin(e.paid) or "-")
+                row.fs[7]:SetText(Live.FmtDur(Max(0, nowE - (tonumber(e.first) or nowE))))
+                row:Show()
+                used = i
+            end
+            for i = used + 1, #custGrid.rows do custGrid.rows[i]:Hide() end
+            custGrid.child:SetHeight(Max(1, used * GRID_ROW_H))
+
+            local L = Customers.last or {}
+            custTop.fs:SetFormattedText(
+                "Live customers: |cffF9C53E%d|r | paid today: |cff33E07A%s|r (%d rides) | driver payouts: %s",
+                L.live or 0, fmtCoin(L.todayGold), L.todayN or 0,
+                (L.byDriver and L.byDriver ~= "" and L.byDriver) or "none yet")
+            custInfo.fs:SetFormattedText("HISTORY - last %d customers (paid, left, cancelled)", #Customers.hist)
+
+            local usedH = 0
+            for i = 1, #Customers.hist do
+                local h = Customers.hist[i]
+                local row = GridRow(custHistGrid, i)
+                row:SetPoint("TOPLEFT", custHistGrid.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+                row.fs[1]:SetText(h.name or "?")
+                row.fs[2]:SetText(h.driver or "-")
+                row.fs[3]:SetText(h.place or "-")
+                row.fs[4]:SetText(custStatusText(h.status))
+                row.fs[5]:SetText((tonumber(h.paid) or 0) > 0 and fmtCoin(h.paid) or "-")
+                row.fs[6]:SetText(date("%d %b %H:%M", tonumber(h.at) or time()))
+                row:Show()
+                usedH = i
+            end
+            for i = usedH + 1, #custHistGrid.rows do custHistGrid.rows[i]:Hide() end
+            custHistGrid.child:SetHeight(Max(1, usedH * GRID_ROW_H))
+        end
+
+        function Customers.Print()
+            Customers.Build()
+            local L = Customers.last or {}
+            WA.Print(string.format("live customers: %d | paid today: %s (%d)", L.live or 0, fmtCoin(L.todayGold), L.todayN or 0))
+            for i = 1, Min(12, #Customers.rows) do
+                local e = Customers.rows[i]
+                WA.Print(string.format("  %-16s -> %-12s @ %-18s %-10s fare %s paid %s wait %s",
+                    e.name or "?", e.driver or "-", e.place or "-", e.status or "?",
+                    fmtCoin(e.price), (tonumber(e.paid) or 0) > 0 and fmtCoin(e.paid) or "-",
+                    Live.FmtDur(Max(0, time() - (tonumber(e.first) or time())))))
+            end
+            if #Customers.rows == 0 then
+                WA.Print("  none live (live tracking reads Wuber's own driver queue - open Wuber drive mode to see customers)")
+            end
+            if (L.byDriver or "") ~= "" then WA.Print("  driver payouts: " .. L.byDriver) end
+        end
+    end
+
+    -- ---------------------------------------------------------- RIDERS (per-driver summons/hour + best locations)
+    local RIDER_COLS = {
+        { key = "name",  label = "Rider",   w = 112, tip = "Rider (driver) name. Click a row to draw his last-12-hours summons chart." },
+        { key = "loc",   label = "Location", w = 126, tip = "Current location of the rider." },
+        { key = "st",    label = "St",      w = 40,  tip = "State: open (violet), busy (gold), paused (grey), off = offline." },
+        { key = "sumH",  label = "S/h",     w = 42,  tip = "S/h = summons completed by this rider in the current hour." },
+        { key = "goldH", label = "G/h",     w = 76,  tip = "G/h = gold earned by this rider in the current hour (observed payouts)." },
+        { key = "avgS",  label = "Avg S/h", w = 50,  tip = "Avg S/h = average summons per hour online (last 12 tracked hours)." },
+        { key = "avgG",  label = "Avg G/h", w = 76,  tip = "Avg G/h = average gold per hour online (last 12 tracked hours)." },
+        { key = "peak",  label = "Peak",    w = 48,  tip = "Peak = best hour: most summons this rider made in a single tracked hour." },
+    }
+    local RLOC_COLS = {
+        { key = "place",  label = "Location",      w = 176, tip = "Location / destination." },
+        { key = "drivers",label = "Drv",           w = 40,  tip = "Drv = number of drivers currently open or busy at this location." },
+        { key = "orders", label = "Ask/h",         w = 44,  tip = "Ask/h = summon requests heard at this location in the last hour." },
+        { key = "fare",   label = "Fare",          w = 62,  tip = "Fare = current fare (price) at this location." },
+        { key = "sumH",   label = "Sum/h",         w = 48,  tip = "Sum/h = observed summons per hour from tracked riders here (this hour or last-12h average)." },
+        { key = "goldH",  label = "Gold/h",        w = 84,  tip = "Gold/h = observed tracked-rider payouts here this hour (or avg of last 12h)." },
+        { key = "est",    label = "Est g/h/driver",w = 96,  tip = "Est g/h/driver = estimated gold per hour per driver = demand x fare / drivers (Spots formula)." },
+        { key = "best",   label = "Best hr",       w = 56,  tip = "Best hr = hour of day (00:00-23:00) with the highest estimated gold per hour here." },
+    }
+
+    local Riders = { sort = "goldH", asc = false, sel = nil, lastRefresh = 0, rows = {}, locs = {}, best = nil }
+    WA.Riders = Riders
+
+    function Riders.Build()
+        if not (WA.Spots and WA.Spots.rows and #WA.Spots.rows > 0) and WA.Spots and WA.Spots.Build then
+            Spots.Build()
+        elseif WA.Spots and WA.Spots.Build then
+            Spots.Build()
+        end
+        Crew.Build()
+        local tr = Live.Track()
+        local hourNow = floor(time() / 3600)
+        local rows = {}
+        local paidByDriver = {}
+        if tr then
+            for _, h in ipairs(tr.cust.history) do
+                if type(h) == "table" and h.status == "paid" and type(h.driver) == "string" then
+                    local d = paidByDriver[strlower(h.driver)]
+                    if not d then d = { n = 0, gold = 0 }; paidByDriver[strlower(h.driver)] = d end
+                    d.n = d.n + 1
+                    d.gold = d.gold + (tonumber(h.paid) or 0)
+                end
+            end
+        end
+        for _, c in ipairs(Crew.rows) do
+            local rec = c.rec or {}
+            local hb = type(rec.hours) == "table" and rec.hours[hourNow] or nil
+            local hbPrev = type(rec.hours) == "table" and rec.hours[hourNow - 1] or nil
+            local upH = Max((tonumber(c.totalSecs) or 0) / 3600, 0.01)
+            local activeH, peak = 0, 0
+            if type(rec.hours) == "table" then
+                for _, b in pairs(rec.hours) do
+                    if type(b) == "table" then
+                        activeH = activeH + 1
+                        local s = tonumber(b.summons) or 0
+                        if s > peak then peak = s end
+                    end
+                end
+            end
+            local avgS = (c.totalSecs or 0) > 0 and ((tonumber(c.totalSummons) or 0) / upH)
+                or (activeH > 0 and ((tonumber(c.totalSummons) or 0) / activeH) or 0)
+            local avgG = (c.totalSecs or 0) > 0 and ((tonumber(c.totalGold) or 0) / upH)
+                or (activeH > 0 and ((tonumber(c.totalGold) or 0) / activeH) or 0)
+            local pd = paidByDriver[strlower(c.name or "")]
+            rows[#rows + 1] = {
+                key = c.key, name = c.name, dest = c.dest, state = c.state,
+                online = c.online, price = c.price, sumH = hb and (tonumber(hb.summons) or 0) or 0,
+                goldH = hb and (tonumber(hb.gold) or 0) or 0,
+                prevS = hbPrev and (tonumber(hbPrev.summons) or 0) or 0,
+                avgS = avgS, avgG = avgG, peak = peak,
+                paidGold = pd and pd.gold or 0, paidN = pd and pd.n or 0,
+            }
+        end
+        local sortKey, asc = Riders.sort, Riders.asc
+        local function val(r)
+            if sortKey == "name" then return strlower(r.name or "") end
+            if sortKey == "loc" then return strlower(r.dest or "") end
+            if sortKey == "st" then return STATE_RANK[r.state] or 9 end
+            if sortKey == "sumH" then return r.sumH end
+            if sortKey == "avgS" then return r.avgS end
+            if sortKey == "avgG" then return r.avgG end
+            if sortKey == "peak" then return r.peak end
+            return r.goldH
+        end
+        table.sort(rows, function(a, b)
+            local va, vb = val(a), val(b)
+            if va == vb then return strlower(a.name or "") < strlower(b.name or "") end
+            if asc then return va < vb end
+            return va > vb
+        end)
+        Riders.rows = rows
+        local found = false
+        for _, r in ipairs(rows) do if r.key == Riders.sel then found = true break end end
+        if not found then
+            Riders.sel = nil
+            for _, r in ipairs(rows) do if r.online then Riders.sel = r.key break end end
+            if not Riders.sel and rows[1] then Riders.sel = rows[1].key end
+        end
+        local selRow
+        for _, r in ipairs(rows) do if r.key == Riders.sel then selRow = r break end end
+        Riders.selRow = selRow
+
+        -- location overview: observed summons/gold from tracked riders + estimate per driver
+        local locs = {}
+        local liveByPlace = {}
+        for _, lp in ipairs(Live.places or {}) do liveByPlace[lp.place] = lp end
+        local ph = tr and type(tr.placeHour) == "table" and tr.placeHour or {}
+        local spotByPlace = {}
+        for _, sr in ipairs((WA.Spots and WA.Spots.rows) or {}) do spotByPlace[sr.place] = sr end
+        local names, seenP = {}, {}
+        for place in pairs(spotByPlace) do if not seenP[place] then seenP[place] = true; names[#names + 1] = place end end
+        for place in pairs(ph) do if not seenP[place] then seenP[place] = true; names[#names + 1] = place end end
+        for place in pairs(liveByPlace) do if not seenP[place] then seenP[place] = true; names[#names + 1] = place end end
+        for _, place in ipairs(names) do
+            local pp = ph[place]
+            local curS, curG, h12S, h12G, h12N = 0, 0, 0, 0, 0
+            if type(pp) == "table" then
+                local cb = pp[hourNow]
+                if type(cb) == "table" then
+                    curS = tonumber(cb.summons) or 0
+                    curG = tonumber(cb.gold) or 0
+                end
+                for hk, b in pairs(pp) do
+                    if type(hk) == "number" and hk > hourNow - 12 and hk <= hourNow and type(b) == "table" then
+                        h12S = h12S + (tonumber(b.summons) or 0)
+                        h12G = h12G + (tonumber(b.gold) or 0)
+                        h12N = h12N + 1
+                    end
+                end
+            end
+            local sr = spotByPlace[place]
+            local lp = liveByPlace[place] or {}
+            local openN = (tonumber(lp.open) or 0) + (tonumber(lp.busy) or 0)
+            local avgS = h12N > 0 and (h12S / h12N) or 0
+            local avgG = h12N > 0 and (h12G / h12N) or 0
+            local est = sr and (tonumber(sr.curGold) or 0) or 0
+            local driversN = Max(1, openN)
+            if est <= 0 and (curG > 0 or avgG > 0) and openN > 0 then est = (curG > 0 and curG or avgG) / openN end
+            locs[#locs + 1] = {
+                place = place, drivers = openN, orders = sr and sr.askedHour or (tonumber(lp.askedHour) or 0),
+                fare = (sr and tonumber(sr.price)) or (tonumber(lp.mid) or tonumber(lp.lo)) or 0,
+                sumH = curS > 0 and curS or avgS, goldH = curG > 0 and curG or avgG,
+                curS = curS, curG = curG, est = est, best = sr and sr.bestHour or nil,
+                score = sr and (tonumber(sr.score) or 0) or 0,
+            }
+        end
+        table.sort(locs, function(a, b)
+            if a.est == b.est then return (a.goldH or 0) > (b.goldH or 0) end
+            return (a.est or 0) > (b.est or 0)
+        end)
+        Riders.locs = locs
+        Riders.best = locs[1] and locs[1].place or nil
+    end
+
+    local ridersPage, ridersTop, ridersRec, ridersGrid, ridersInfo, ridersGraphLbl, ridersGraph,
+          ridersLocTitle, ridersLocGrid, ridersNote, ridersTitle
+
+    do
+        local p = NewPage("Riders")
+        ridersPage = p
+        ridersTop = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        ridersTop:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -2)
+        Tip(ridersTop, "Best spot now / top rider", "Recommended location right now (estimated gold/h per driver, drivers, ask/h, fare) and the top rider this hour.")
+        ridersRec = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        ridersRec:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -22)
+        Tip(ridersRec, "Riders overview", "Tracked riders, how many are online, locations with data and exact paid rides seen via Customers.")
+        ridersTitle = NewLabel(p, "RIDERS  |  S/h + G/h = this hour  |  Avg = per hour online  |  Peak = best hour  |  click a row for the hourly chart", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        ridersTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -42)
+        Tip(ridersTitle, "Riders", "Per-rider summons and gold this hour, averages per hour online, and peak hour. Click a row to draw that rider's last-12-hours summons chart. Hover short column names for definitions.")
+        ridersGrid = MakeGrid(p, RIDER_COLS, 6, nil, function(key)
+            Riders.sel = key
+            Riders.lastRefresh = 0
+        end)
+        AddHeader(ridersGrid, function(key)
+            if Riders.sort == key then Riders.asc = not Riders.asc else
+                Riders.sort = key
+                Riders.asc = (key == "name" or key == "loc" or key == "st")
+            end
+            Riders.lastRefresh = 0
+        end)
+        ridersInfo = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        ridersInfo:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -196)
+        ridersGraphLbl = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        ridersGraphLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -218)
+        ridersGraph = MakeChart(p, 160, 620, { fmt = "int", name = "Summons", color = TC.accent })
+        ridersLocTitle = NewLabel(p, "", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        ridersLocTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -374)
+        Tip(ridersLocTitle, "Locations overview", "What riders are making per location and the best spot right now. Click a location row to select it on the Spots tab. Hover short column names for definitions.")
+        ridersLocGrid = MakeGrid(p, RLOC_COLS, 4, nil, function(key)
+            if WA.Spots then WA.Spots.sel = key; WA.Spots.lastRefresh = 0 end
+        end)
+        AddHeader(ridersLocGrid, function() end)
+        ridersNote = NewLabel(p, "Gold/h = observed tracked-rider payouts this hour (or avg of last 12h)  |  Est g/h/driver = demand x fare / drivers (Spots formula)", TC.off[1], TC.off[2], TC.off[3], FONT_SMALL)
+        Tip(ridersNote, "Locations overview", "Gold/h = observed tracked-rider payouts this hour (or average of the last 12 hours). Est g/h/driver uses the Spots formula: demand x fare / drivers.")
+
+        p.layout = function(w, h)
+            local inner = math.max(200, floor(w - 28))
+            ridersTop:SetWidth(inner); ridersRec:SetWidth(inner); ridersTitle:SetWidth(inner)
+            ridersGrid:Layout(14, -62, inner, 6)
+            local infoY = ridersGrid.bottomY - 6
+            ridersInfo:ClearAllPoints(); ridersInfo:SetPoint("TOPLEFT", p, "TOPLEFT", 14, infoY); ridersInfo:SetWidth(inner)
+            local glY = infoY - 22
+            ridersGraphLbl:ClearAllPoints(); ridersGraphLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, glY); ridersGraphLbl:SetWidth(inner)
+            local chartY = glY - 22
+            local noteY = -h + 4
+            ridersNote:ClearAllPoints(); ridersNote:SetPoint("TOPLEFT", p, "TOPLEFT", 14, noteY); ridersNote:SetWidth(inner)
+            local locGridBottom = noteY + 16 + 6
+            local locGridY = locGridBottom + 92
+            local locTitleY = locGridY + 20
+            ridersLocTitle:ClearAllPoints(); ridersLocTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, locTitleY); ridersLocTitle:SetWidth(inner)
+            ridersLocGrid:Layout(14, locGridY, inner, 4)
+            local chartH = math.max(100, h + chartY - 164)
+            ridersGraph:ClearAllPoints(); ridersGraph:SetPoint("TOPLEFT", p, "TOPLEFT", 14, chartY)
+            ridersGraph:Resize(inner, chartH)
+        end
+        Riders.Refresh = function()
+            if not ridersPage or not ridersPage:IsShown() then return end
+            local t = GetTime()
+            if Riders.lastRefresh and t - Riders.lastRefresh < 1.5 then return end
+            Riders.lastRefresh = t
+            Riders.Build()
+
+            local best = nil
+            for _, l in ipairs(Riders.rows) do
+                if l.online and (not best or l.goldH > (best.goldH or 0)) then best = l end
+            end
+            local parts = {}
+            if Riders.best then
+                local b
+                for _, l in ipairs(Riders.locs) do if l.place == Riders.best then b = l break end end
+                if b then
+                    parts[#parts + 1] = string.format("BEST SPOT NOW: |cffF9C53E%s|r (est %s/h per driver, %d drivers, ask/h %d, fare %s)",
+                        b.place, fmtCoin(b.est), b.drivers or 0, b.orders or 0, fmtCoin(b.fare))
+                end
+            end
+            if best then
+                parts[#parts + 1] = string.format("top rider this hr: |cff33E07A%s|r @ %s (%d sum, %s)",
+                    best.name, best.dest or "?", best.sumH or 0, fmtCoin(best.goldH))
+            end
+            ridersTop.fs:SetText(#parts > 0 and table.concat(parts, "  |  ") or "No rider data yet - leave the client online while Wuber runs.")
+            ridersRec.fs:SetFormattedText("Tracked riders: %d | online: %d | locations with data: %d | exact paid via customers: %d rides",
+                #Riders.rows, (function() local n=0 for _,r in ipairs(Riders.rows) do if r.online then n=n+1 end end return n end)(),
+                #Riders.locs, (function() local n=0 for _,r in ipairs(Riders.rows) do n=n+(r.paidN or 0) end return n end)())
+
+            for i, c in ipairs(RIDER_COLS) do
+                local h = ridersGrid.headers[i]
+                local active = Riders.sort == c.key
+                h.fs:SetText(c.label .. (active and (Riders.asc and " ^" or " v") or ""))
+                h.fs:SetTextColor(active and TC.gold[1] or TC.muted[1], active and TC.gold[2] or TC.muted[2], active and TC.gold[3] or TC.muted[3])
+            end
+            local used = 0
+            for i = 1, #Riders.rows do
+                local e = Riders.rows[i]
+                local row = GridRow(ridersGrid, i)
+                row.value = e.key
+                row:SetPoint("TOPLEFT", ridersGrid.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+                local sel = Riders.sel == e.key
+                row.fs[1]:SetText((sel and "|cffF9C53E> " or "") .. e.name)
+                row.fs[2]:SetText(e.dest or "-")
+                row.fs[3]:SetText(e.online and stateText(e.state) or "|cff6F6990off|r")
+                row.fs[4]:SetText((e.sumH or 0) > 0 and tostring(e.sumH) or "-")
+                row.fs[5]:SetText((e.goldH or 0) > 0 and fmtCoin(e.goldH) or "-")
+                row.fs[6]:SetText(string.format("%.1f", e.avgS or 0))
+                row.fs[7]:SetText((e.avgG or 0) > 0 and fmtCoin(e.avgG) or "-")
+                row.fs[8]:SetText((e.peak or 0) > 0 and tostring(e.peak) or "-")
+                row:Show()
+                used = i
+            end
+            for i = used + 1, #ridersGrid.rows do ridersGrid.rows[i]:Hide() end
+            ridersGrid.child:SetHeight(Max(1, used * GRID_ROW_H))
+
+            local selRow = Riders.selRow
+            if selRow then
+                ridersInfo.fs:SetFormattedText(
+                    "%s @ %s: this hour %d sum / %s | last hour %d sum | paid customers: %s (%d) | avg %.1f sum/h, %s/h",
+                    selRow.name, selRow.dest or "?", selRow.sumH or 0, fmtCoin(selRow.goldH),
+                    selRow.prevS or 0, fmtCoin(selRow.paidGold or 0), selRow.paidN or 0,
+                    selRow.avgS or 0, fmtCoin(selRow.avgG or 0))
+                ridersGraphLbl.fs:SetFormattedText("SUMMONS PER HOUR - LAST 12 HOURS - %s", selRow.name)
+                local series = {}
+                local nowH = floor(time() / 3600)
+                local rec = selRow.key and Live.Track().drivers[selRow.key] or nil
+                for i = 12, 1, -1 do
+                    local hk = nowH - (i - 1)
+                    local b = rec and type(rec.hours) == "table" and rec.hours[hk] or nil
+                    local s = b and (tonumber(b.summons) or 0) or 0
+                    local g = b and (tonumber(b.gold) or 0) or 0
+                    series[#series + 1] = {
+                        v = s, label = date("%H", hk * 3600),
+                        tip = string.format("%s: %d summons, %s (est)", date("%H:00", hk * 3600), s, fmtCoin(g)),
+                    }
+                end
+                DrawBars(ridersGraph, series, "Summons", "int")
+            else
+                ridersInfo.fs:SetText("No riders tracked yet - Wuber beacons are sampled every 5s.")
+                ridersGraphLbl.fs:SetText("SUMMONS PER HOUR - LAST 12 HOURS")
+                DrawBars(ridersGraph, {}, "Summons", "int")
+            end
+
+            ridersLocTitle.fs:SetText("LOCATIONS OVERVIEW  (what riders are making, best spot = " .. (Riders.best or "-") .. ")")
+            local usedL = 0
+            for i = 1, #Riders.locs do
+                local e = Riders.locs[i]
+                local row = GridRow(ridersLocGrid, i)
+                row.value = e.place
+                row:SetPoint("TOPLEFT", ridersLocGrid.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+                local sel = Riders.best == e.place
+                row.fs[1]:SetText((sel and "|cffF9C53E* " or "") .. e.place)
+                row.fs[2]:SetText(tostring(e.drivers or 0))
+                row.fs[3]:SetText(tostring(e.orders or 0))
+                row.fs[4]:SetText(fmtCoin(e.fare))
+                row.fs[5]:SetText(string.format("%.1f", e.sumH or 0))
+                row.fs[6]:SetText((e.goldH or 0) > 0 and fmtCoin(e.goldH) or "-")
+                row.fs[7]:SetText((e.est or 0) > 0 and fmtCoin(e.est) or "-")
+                row.fs[8]:SetText(e.best and string.format("%02d:00", e.best) or "-")
+                row:Show()
+                usedL = i
+            end
+            for i = usedL + 1, #ridersLocGrid.rows do ridersLocGrid.rows[i]:Hide() end
+            ridersLocGrid.child:SetHeight(Max(1, usedL * GRID_ROW_H))
+        end
+
+        function Riders.Print()
+            Riders.Build()
+            WA.Print(string.format("recommended location: %s | tracked riders: %d",
+                Riders.best or "-", #Riders.rows))
+            for i = 1, Min(10, #Riders.rows) do
+                local e = Riders.rows[i]
+                WA.Print(string.format("  %-16s @ %-18s %-8s | this hr %d sum %s | avg %.1f sum/h %s/h | peak %d/h",
+                    e.name or "?", e.dest or "-", e.online and (e.state or "?") or "offline",
+                    e.sumH or 0, fmtCoin(e.goldH), e.avgS or 0, fmtCoin(e.avgG), e.peak or 0))
+            end
+            if #Riders.locs > 0 then
+                WA.Print("  locations:")
+                for i = 1, Min(8, #Riders.locs) do
+                    local e = Riders.locs[i]
+                    WA.Print(string.format("    %-22s drv %d | ask/h %d | fare %s | sum/h %.1f | gold/h %s | est %s/h/driver",
+                        e.place, e.drivers or 0, e.orders or 0, fmtCoin(e.fare), e.sumH or 0, fmtCoin(e.goldH), fmtCoin(e.est)))
+                end
+            end
+        end
+    end
+
+    -- ---------------------------------------------------------- timers/events
+    WA.EventFrame:RegisterEvent("PLAYER_MONEY")
+    WA.On("PLAYER_MONEY", function()
+        Live.SampleMoney()
+        if Spots and Spots.lastRefresh then Spots.lastRefresh = 0 end
+    end)
+    WA.Every(60, function() Live.SampleMoney() end)
+    WA.Every(2, function()
+        if crewPage and crewPage:IsShown() then Crew.Refresh() end
+        if spotsPage and spotsPage:IsShown() then Spots.Refresh() end
+        if ridersPage and ridersPage:IsShown() then Riders.Refresh() end
+    end)
+    WA.Every(1, function()
+        Live.SampleCustomers()
+        if custPage and custPage:IsShown() then Customers.Refresh() end
+    end)
+end
+
+-- keep sampling while online (so history/competition builds even at level 1 with the UI closed)
+WA.Every(5, function() Live.Sample() end)
+-- refresh the Live tab while it is open
+WA.Every(1, function()
+    if livePage and livePage:IsShown() then Live.Refresh() end
+end)
+
+----------------------------------------------------------- responsive layout + window size
+local function SaveUISize()
+    if not (WA and WA.db and WA.db.ui and frame) then return end
+    local w, h = tonumber(frame:GetWidth()), tonumber(frame:GetHeight())
+    if w and h and w >= WIN_MIN_W - 1 and h >= WIN_MIN_H - 1 then
+        WA.db.ui.w = floor(w + 0.5)
+        WA.db.ui.h = floor(h + 0.5)
+    end
+end
+
+function UI.Layout()
+    if not frame then return end
+    local w = tonumber(frame:GetWidth()) or WIN_DEF_W
+    local h = tonumber(frame:GetHeight()) or WIN_DEF_H
+    if w < 400 then w = WIN_DEF_W end
+    if h < 300 then h = WIN_DEF_H end
+
+    -- tabs: 10 pill buttons that fill the tablet header width
+    local n = #TABS
+    local avail = w - 28
+    local tabW = math.min(108, floor((avail - (n - 1) * TAB_GAP) / n))
+    if tabW < 48 then tabW = 48 end
+    local rowW = n * tabW + (n - 1) * TAB_GAP
+    local startX = math.max(14, floor((w - rowW) / 2))
+    for i, name in ipairs(TABS) do
+        local b = tabBtns[name]
+        if b then
+            b:ClearAllPoints()
+            b:SetPoint("TOPLEFT", frame, "TOPLEFT", startX + (i - 1) * (tabW + TAB_GAP), -36)
+            b:SetSize(tabW, 24)
+            if b.fs then
+                if b.fs.SetWordWrap then b.fs:SetWordWrap(false) end
+                b.fs:SetText(name)
+            end
+        end
+    end
+
+    local pw = math.max(100, w - 24)
+    local ph = math.max(100, h - 68 - 30)
+    for _, p in pairs(pages) do
+        if p.layout then p.layout(pw, ph) end
+    end
+end
+
+function UI.ApplySavedSize()
+    local ui = (WA.db and WA.db.ui) or {}
+    local w, h = ClampSize(ui.w, ui.h)
+    frame:SetSize(w, h)
+    if WA.db and WA.db.ui then WA.db.ui.w, WA.db.ui.h = w, h end
+    UI.Layout()
+end
+
+frame:SetScript("OnSizeChanged", function()
+    if UI.Layout then UI.Layout() end
+    SaveUISize()
+end)
+frame:SetScript("OnShow", function() if UI.Layout then UI.Layout() end end)
+UI.Layout()
+
+----------------------------------------------------------- status bar
+local bar = CreateFrame("Frame", nil, frame, "BackdropTemplate")
+bar:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 10, 4)
+bar:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -28, 4)
+bar:SetHeight(22)
+Panel(bar, TC.panel, 0.96, 1, 1, TC.line)
+local statusText = FS(bar, "OVERLAY", FONT_SMALL)
+statusText:SetPoint("LEFT", bar, "LEFT", 8, 0)
+statusText:SetPoint("RIGHT", bar, "RIGHT", -8, 0)
+statusText:SetJustifyH("LEFT")
+statusText:SetText("WuberAbuse ready")
+
+function UI.Refresh()
+    if not frame:IsShown() then return end
+    if not WA.db then return end
+    if UI.RefreshGeneral then UI.RefreshGeneral() end
+    if UI.RefreshInvite  then UI.RefreshInvite()  end
+    if UI.RefreshSpot    then UI.RefreshSpot()    end
+    if UI.RefreshWuber   then UI.RefreshWuber()   end
+    statusText:SetFormattedText(
+        "WA %s | Wuber: %s | hooked: %d | queue: %d | /sec: %.1f | bumps: %d | #1: %d",
+        WA.db.enabled and "|cff33E07AON|r" or "|cffFF5C7AOFF|r",
+        H.detected and "yes" or "no", H.Count(), #Inv.queue, Inv.PerSecond(),
+        Spot.bumps, Spot.forced)
+    WA.UIRefresh = false
+end
+
+WA.Every(0.3, function() UI.Refresh() end)
+
+-------------------------------------------------------------- minimap
+local mm = CreateFrame("Button", "WuberAbuseMinimap", Minimap)
+mm:SetSize(32, 32)
+mm:SetFrameStrata("MEDIUM")
+mm:EnableMouse(true)
+mm:RegisterForDrag("LeftButton")
+mm:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+mm:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+local mmBg = mm:CreateTexture(nil, "BACKGROUND")
+mmBg:SetSize(18, 18); mmBg:SetPoint("CENTER"); mmBg:SetColorTexture(0.30, 0.55, 0.90, 1)
+local mmTxt = FS(mm, "OVERLAY", F_NORM)
+mmTxt:SetPoint("CENTER", mm, "CENTER", 0, 0)
+mmTxt:SetText("W")
+
+local function PlaceMinimap()
+    local a = (WA.accountDB and WA.accountDB.minimapAngle) or 1.9
+    mm:ClearAllPoints()
+    mm:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * 58, math.sin(a) * 58)
+end
+PlaceMinimap()
+
+mm:SetScript("OnClick", function()
+    if frame:IsShown() then frame:Hide() else frame:Show(); ShowTab("General") end
+end)
+mm:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:AddLine("WuberAbuse")
+    GameTooltip:AddLine("Click to open. Drag to move.", 1, 1, 1)
+    GameTooltip:Show()
+end)
+mm:SetScript("OnLeave", function() GameTooltip:Hide() end)
+mm:SetScript("OnDragStart", function(self)
+    self:SetScript("OnUpdate", function()
+        local x, y = Minimap:GetCenter()
+        local cx, cy = GetCursorPosition()
+        local sc = Minimap:GetEffectiveScale()
+        if WA.accountDB then
+            WA.accountDB.minimapAngle = math.atan2(cy / sc - y, cx / sc - x)
+        end
+        PlaceMinimap()
+    end)
+end)
+mm:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
+
+---------------------------------------------------------------- slash
+function WA.Toggle()
+    if frame:IsShown() then frame:Hide() else frame:Show(); ShowTab("General"); UI.Refresh() end
+end
+
+SLASH_WUBERABUSE1, SLASH_WUBERABUSE2, SLASH_WUBERABUSE3 = "/wab", "/wuberabuse", "/wb"
+SlashCmdList["WUBERABUSE"] = function(msg)
+    local cmd, arg = tostring(msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
+    cmd = strlower(cmd or "")
+    if cmd == "" then frame:Show(); ShowTab("General"); UI.Refresh(); return end
+    if cmd == "on"     then WA.db.enabled = true;  WA.Print("ON") return end
+    if cmd == "off"    then WA.db.enabled = false; WA.Print("OFF") return end
+    if cmd == "scan"   then H.Scan() return end
+    if cmd == "probe"  then frame:Show(); ShowTab("General"); H.Probe() return end
+    if cmd == "detect" then Spot.Detect() return end
+    if cmd == "go"     then Inv.Rescan(false); Inv.Flush(); Spot.Now() return end
+    if cmd == "now"    then Spot.Now() return end
+    if cmd == "invite" then Inv.Rescan(true); Inv.Flush() return end
+    if cmd == "record" then
+        H.recording = not H.recording
+        WA.Print("recording", H.recording and "STARTED" or "STOPPED", "(#calls:", #H.seq, ")")
+        return
+    end
+    if cmd == "play"  then H.Playback(tonumber(arg) or WA.db.play.count, WA.db.play.delay, WA.db.play.loop) return end
+    if cmd == "reset" then WA.ResetProfile() return end
+    if cmd == "live"    then frame:Show(); ShowTab("Live"); UI.Refresh(); return end
+    if cmd == "crew"    then frame:Show(); ShowTab("Crew"); UI.Refresh(); return end
+    if cmd == "spots" or cmd == "best" then frame:Show(); ShowTab("Spots"); UI.Refresh(); return end
+    if cmd == "riders" or cmd == "recommend" then frame:Show(); ShowTab("Riders"); UI.Refresh(); return end
+    if cmd == "customers" or cmd == "cust" then frame:Show(); ShowTab("Customers"); UI.Refresh(); return end
+    if cmd == "places"  then Live.PrintPlaces() return end
+    if cmd == "drivers" then Live.PrintDrivers() return end
+    WA.Print("commands: on off scan probe detect go now invite live crew riders customers spots best places drivers record play reset")
+end
+
+---------------------------------------------------------------- init
+function WA.Bootstrap()
+    WA.InitDB()
+    if UI and UI.ApplySavedSize then pcall(UI.ApplySavedSize) end
+    for _, mod in pairs(WA.Modules) do
+        if mod.Init then WA.Call(mod.Init, mod) end
+    end
+    WA.Ready = true
+    WA.LogAdd("|cff33E07Aloaded|r v" .. WA.Version .. " | " .. H.Count() .. " hooks")
+    WA.Print("ready. type |cffA974F5/wab|r | |cffA974F5/wab probe|r")
+end

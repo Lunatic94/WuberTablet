@@ -1,0 +1,10 @@
+## Interface: 16001, 11509, 11507
+## Title: Wuber Abuse
+## Notes: Faster invites + always #1 Wuber summon spot.  /wab
+## Author: you
+## Version: 1.5.0
+## SavedVariables: WuberAbuseDB
+## SavedVariablesPerCharacter: WuberAbuseCharDB
+## OptionalDeps: Wuber
+
+WuberAbuse.lua
