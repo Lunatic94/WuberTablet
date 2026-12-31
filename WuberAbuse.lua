@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.6"
+WA.Name, WA.Version = ADDON_NAME, "1.5.7"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -2405,8 +2405,8 @@ do
         { "/wab places     - print top places (orders, competition, demand)" },
         { "/wab drivers    - print drivers online grouped by location" },
         { "/wab crew       - driver gold/summons/sold/uptime table + gold chart" },
-        { "/wab riders     - per-driver summons/hour + Sold trades + best locations" },
-        { "/wab trades [n] - sales leaderboard + recent disappear>return trades" },
+        { "/wab riders     - per-driver summons/hour + Sold (verified summons) + best locations" },
+        { "/wab trades [n] - verified-sales leaderboard + recent verified sales" },
         { "/wab snipe - weak #1 spots + paper-tiger crews (crew of 3 but clickers offline / raid full)" },
         { "/wab customers  - live summon customers (status) + paid history" },
         { "/wab spots      - best place + best gold/hour recommendations" },
@@ -2500,7 +2500,7 @@ function Live.Track()
     -- schema 2 (v1.5.3): old versions counted every free-seat drop (invites, crew joins,
     -- declines) as a completed summon. Reset completion counters once; keep uptime/places,
     -- clear rank baselines so Wuber's verified counter starts fresh without counting lifetime.
-    if tonumber(t.version) ~= 2 then
+    if (tonumber(t.version) or 0) < 2 then
         t.version = 2
         t.placeHour = nil
         if type(t.drivers) == "table" then
@@ -2513,6 +2513,33 @@ function Live.Track()
                     if type(rec.days) == "table" then
                         for _, dd in pairs(rec.days) do
                             if type(dd) == "table" then dd.summons, dd.gold = 0, 0 end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    -- schema 3 (v1.5.7): Sold now comes from Wuber's verified-summon counter (driver beacon
+    -- field 22, the tooltip's "N verified summons") instead of the old disappear/reappear
+    -- guess (which fired on price updates, pauses and relogs). Drop the old guessed sales;
+    -- keep verified levels so the next comparison starts from Wuber's real count.
+    if (tonumber(t.version) or 0) < 3 then
+        t.version = 3
+        t.trades = nil
+        if type(t.drivers) == "table" then
+            for _, rec in pairs(t.drivers) do
+                if type(rec) == "table" then
+                    rec.tradeCount, rec.tradeGold, rec.trades = nil, nil, nil
+                    rec.saleGap, rec.listed = nil, nil
+                    rec.verifiedLast = tonumber(rec.rank) or nil
+                    if type(rec.days) == "table" then
+                        for _, dd in pairs(rec.days) do
+                            if type(dd) == "table" then dd.trades, dd.tradeGold = nil, nil end
+                        end
+                    end
+                    if type(rec.hours) == "table" then
+                        for _, hb in pairs(rec.hours) do
+                            if type(hb) == "table" then hb.trades, hb.tradeGold = nil, nil end
                         end
                     end
                 end
@@ -3290,35 +3317,35 @@ do
         local want = strlower(tostring(arg or ""))
         local recs = {}
         for k, rec in pairs(tr.drivers) do
-            if type(rec) == "table" and (tonumber(rec.tradeCount) or 0) > 0 then
+            if type(rec) == "table" and ((tonumber(rec.verifiedLast) or 0) > 0 or (tonumber(rec.tradeCount) or 0) > 0) then
                 recs[#recs + 1] = { key = k, name = rec.name or tostring(k), rec = rec }
             end
         end
         table.sort(recs, function(a, b)
-            local na, nb = tonumber(a.rec.tradeCount) or 0, tonumber(b.rec.tradeCount) or 0
+            local na = tonumber(a.rec.verifiedLast) or tonumber(a.rec.tradeCount) or 0
+            local nb = tonumber(b.rec.verifiedLast) or tonumber(b.rec.tradeCount) or 0
             if na == nb then return tostring(a.name) < tostring(b.name) end
             return na > nb
         end)
         if want == "" then
-            WA.Print("trades / sales (driver disappears from Wuber open list, then appears open again = 1 sale):")
+            WA.Print("sold summons (Wuber verified-summon count per rider; each increase = one completed sale):")
             for i = 1, Min(12, #recs) do
                 local r = recs[i].rec
                 local lt = type(r.trades) == "table" and r.trades[#r.trades] or nil
-                WA.Print(string.format("  %-16s sold %-4d gold %s%s",
-                    recs[i].name, tonumber(r.tradeCount) or 0, fmtCoin(r.tradeGold or 0),
-                    lt and string.format(" | last: %s > %s %s (%s ago, gone %s)", lt.from or "?", lt.to or "?",
-                        fmtCoin(lt.copper or lt.price or 0), FmtDur(Max(0, time() - (lt.at or time()))), FmtDur(lt.dur or 0)) or ""))
+                WA.Print(string.format("  %-16s sold %-4d logged %-3d gold %s%s",
+                    recs[i].name, tonumber(r.verifiedLast) or 0, tonumber(r.tradeCount) or 0, fmtCoin(r.tradeGold or 0),
+                    lt and string.format(" | last: %s %s (%s ago, verified)", lt.place or lt.to or "?",
+                        fmtCoin(lt.copper or lt.price or 0), FmtDur(Max(0, time() - (lt.at or time())))) or ""))
             end
             if #recs == 0 then WA.Print("  no sales yet - leave the client online while Wuber runs") end
-            WA.Print("recent sales:")
+            WA.Print("recent verified sales:")
             local list = type(tr.trades) == "table" and tr.trades or {}
             for i = Max(1, #list - 14), #list do
                 local e = list[i]
                 if type(e) == "table" then
-                    WA.Print(string.format("  %s  %-14s %s > %s  %s  gone %s (%s)",
+                    WA.Print(string.format("  %s  %-14s %-18s %s  (verified)",
                         date("%d %b %H:%M", tonumber(e.at) or time()), e.name or "?",
-                        e.from or "?", e.to or "?", fmtCoin(e.copper or e.price or 0),
-                        FmtDur(e.dur or 0), e.why or "?"))
+                        e.place or e.to or "?", fmtCoin(e.copper or e.price or 0)))
                 end
             end
             if #list == 0 then WA.Print("  none yet") end
@@ -3329,14 +3356,15 @@ do
             end
             if not found then WA.Print("no sales for driver matching: " .. tostring(arg or "")) return end
             local rec = found.rec
-            WA.Print(string.format("%s: sold %d, trade gold %s", found.name, tonumber(rec.tradeCount) or 0, fmtCoin(rec.tradeGold or 0)))
+            WA.Print(string.format("%s: sold %d verified summons, %d logged while tracking, gold %s", found.name,
+                tonumber(rec.verifiedLast) or 0, tonumber(rec.tradeCount) or 0, fmtCoin(rec.tradeGold or 0)))
             local list = type(rec.trades) == "table" and rec.trades or {}
             for i = #list, Max(1, #list - 19), -1 do
                 local e = list[i]
                 if type(e) == "table" then
-                    WA.Print(string.format("  %s  %s > %s  %s  gone %s (%s)",
-                        date("%d %b %H:%M", tonumber(e.at) or time()), e.from or "?", e.to or "?",
-                        fmtCoin(e.copper or e.price or 0), FmtDur(e.dur or 0), e.why or "?"))
+                    WA.Print(string.format("  %s  %-18s %s  (verified)",
+                        date("%d %b %H:%M", tonumber(e.at) or time()), e.place or e.to or "?",
+                        fmtCoin(e.copper or e.price or 0)))
                 end
             end
         end
@@ -3553,19 +3581,15 @@ do
             AddEvent(rec, nowE, "seat")
         end
 
-        -- Trade tracking: a driver leaves Wuber's open list (busy with a customer, paused,
-        -- or gone from the beacons), then appears open again. Each return inside the window
-        -- is one successful sale/trade, saved with the zone and fare where he disappeared.
-        local SALE_MIN_GAP, SALE_MAX_GAP = 5, 3600
-        local function AddTrade(rec, k, tr, nowE, gone, toPlace, toPrice, dur)
-            dur = floor(tonumber(dur) or 0)
-            local fromPlace = (type(gone.place) == "string" and gone.place ~= "") and gone.place or "?"
-            local toP = (type(toPlace) == "string" and toPlace ~= "") and toPlace or fromPlace
-            local copper = tonumber(gone.price)
-            if copper == nil or (copper <= 0 and gone.guild ~= true) then copper = tonumber(toPrice) or 0 end
-            copper = Max(0, floor(copper))
-            local row = { at = nowE, from = fromPlace, to = toP, place = toP,
-                          price = copper, copper = copper, dur = dur, why = gone.state or "gone" }
+        -- Verified sales: each increase of Wuber's verified-summon counter (d.rank, shown in
+        -- Wuber's rider tooltip as "<Title>: N verified summons") is one ride this driver
+        -- actually sold and completed. No guessing from disappear/reappear: a price update,
+        -- pause or relog no longer creates a fake sale.
+        local function AddTrade(rec, k, tr, nowE, place, copper)
+            place = (type(place) == "string" and place ~= "") and place or rec.lastPlace or "?"
+            copper = Max(0, floor(tonumber(copper) or 0))
+            local row = { at = nowE, from = place, to = place, place = place,
+                          price = copper, copper = copper, dur = 0, why = "verified" }
             rec.trades = type(rec.trades) == "table" and rec.trades or {}
             rec.trades[#rec.trades + 1] = row
             while #rec.trades > 40 do tremove(rec.trades, 1) end
@@ -3583,8 +3607,8 @@ do
             hb.trades = (tonumber(hb.trades) or 0) + 1
             hb.tradeGold = (tonumber(hb.tradeGold) or 0) + copper
             tr.trades = type(tr.trades) == "table" and tr.trades or {}
-            local g = { at = nowE, key = k, name = rec.name, from = fromPlace, to = toP,
-                        place = toP, price = copper, copper = copper, dur = dur, why = row.why }
+            local g = { at = nowE, key = k, name = rec.name, from = place, to = place,
+                        place = place, price = copper, copper = copper, dur = 0, why = row.why }
             tr.trades[#tr.trades + 1] = g
             while #tr.trades > 200 do tremove(tr.trades, 1) end
             return row
@@ -3607,7 +3631,8 @@ do
                 local sinceSeen = rec._seenAt and (nowE - rec._seenAt) or 999
                 if sinceSeen > 15 then rec.prev = nil end
                 if sinceSeen > 60 then rec.pending = nil; rec.events = nil end
-                if sinceSeen > 300 then rec.rank = nil end
+                -- keep rec.rank/rec.verifiedLast across absences so verified summons completed
+                -- while the driver was briefly out of range are still counted on return.
                 rec.lastSeen = nowE
                 if type(d.dest) == "string" and d.dest ~= "" then rec.lastPlace = d.dest end
                 rec.lastPrice = Live.PriceOf(W, d)
@@ -3646,28 +3671,6 @@ do
                 rec.lastFare = price
                 rec.lastGuild = (d.guildHouse == true) or nil
 
-                -- trade presence: open list -> disappears (busy/paused/offline) -> open again = 1 sale
-                if st == "open" then
-                    if rec.listed ~= true then
-                        local sg = rec.saleGap
-                        if type(sg) == "table" then
-                            local dur = nowE - (tonumber(sg.at) or nowE)
-                            if dur >= SALE_MIN_GAP and dur <= SALE_MAX_GAP then
-                                AddTrade(rec, k, tr, nowE, sg, rec.lastPlace, price, dur)
-                            end
-                            rec.saleGap = nil
-                        end
-                        rec.listed = true
-                    end
-                else
-                    if rec.listed == true then
-                        rec.listed = false
-                        rec.saleGap = { at = nowE, place = oldPlace or rec.lastPlace, price = oldFare, state = st, guild = oldGuild }
-                    elseif type(rec.saleGap) == "table" and nowE - (tonumber(rec.saleGap.at) or nowE) > SALE_MAX_GAP then
-                        rec.saleGap = nil
-                    end
-                end
-
                 local seats = tonumber(d.seats)
                 local prev = rec.prev
 
@@ -3705,10 +3708,11 @@ do
                     end
                 end
 
-                -- 2) Wuber verified summons counter (lifetime field 22)
+                -- 2) Wuber verified summons counter (lifetime field 22 = the tooltip's "N verified summons")
                 local rank = tonumber(d.rank)
                 if rank and rank >= 1 then rank = floor(rank) else rank = nil end
                 if rank then
+                    rec.verifiedLast = rank -- exact lifetime verified count reported by Wuber
                     if rec.rank == nil then
                         rec.rank = rank -- first observation: baseline only, never count lifetime
                     elseif rank > rec.rank then
@@ -3722,11 +3726,14 @@ do
                                 local pp = tonumber(p.price) or 0
                                 if pp <= 0 then pp = price end
                                 AddSummon(rec, k, tr, 1, pp, nowE, "rank", p.place)
+                                AddTrade(rec, k, tr, nowE, p.place, pp)
                             elseif PopEvent(rec, nowE, "seat") then
                                 -- pair with a confirmed seat completion already counted
+                                AddTrade(rec, k, tr, nowE, rec.lastPlace, price)
                             else
                                 AddSummon(rec, k, tr, 1, price, nowE, "rank")
                                 AddEvent(rec, nowE, "rank")
+                                AddTrade(rec, k, tr, nowE, rec.lastPlace, price)
                             end
                         end
                     elseif rank < rec.rank then
@@ -3755,22 +3762,6 @@ do
             end
         end
 
-        -- drivers that left Wuber's driver list entirely (offline/expired): start their sale gap
-        for k, rec in pairs(tr.drivers) do
-            if type(rec) == "table" and not seenKeys[k] then
-                if rec.listed == true then
-                    rec.listed = false
-                    local last = tonumber(rec.lastSeen) or 0
-                    if nowE - last <= 60 then
-                        rec.saleGap = { at = nowE, place = rec.lastPlace, price = rec.lastFare, state = "offline", guild = rec.lastGuild }
-                    else
-                        rec.saleGap = nil
-                    end
-                elseif type(rec.saleGap) == "table" and nowE - (tonumber(rec.saleGap.at) or nowE) > SALE_MAX_GAP then
-                    rec.saleGap = nil
-                end
-            end
-        end
 
         -- prune: 14 days of daily history, forget drivers gone 60+ days
         local dayCut = tonumber(date("%Y%m%d", nowE - 14 * 86400)) or 0
@@ -3959,7 +3950,7 @@ do
         { key = "sumHour",  label = "S/h",      w = 46,  tip = "S/h = completed summons in the current hour (Wuber verified-rank + seat-cycle union)." },
         { key = "uptime",   label = "Up",       w = 54,  tip = "Up = tracked uptime (total time this driver was seen online)." },
         { key = "summons",  label = "Sum",      w = 40,  tip = "Sum = completed summons: Wuber verified-rank increases merged with seat-cycle completions (declined invites ignored, verified rides never double counted)." },
-        { key = "trades",   label = "Sold",     w = 44,  tip = "Sold = successful sales/trades: every time this driver disappears from Wuber's open list (gets a customer / busy, pauses or logs off) and appears open again, counted once with the zone and fare seen at disappearance." },
+        { key = "trades",   label = "Sold",     w = 44,  tip = "Sold = Wuber's verified summons count for this driver (exactly the 'N verified summons' shown in Wuber's rider tooltip). Each increase is one rider who asked through Wuber and arrived by this driver's summon - a real completed sale. No guessing from disappear/reappear; old guessed sales were cleared in v1.5.7." },
         { key = "gold",     label = "Gold",     w = 84,  tip = "Gold = estimated earnings: completed summons x fare seen when each summon completed (guild-house free rides count 0)." },
         { key = "seen",     label = "Seen",     w = 42,  tip = "Seen = how long ago this driver was last heard." },
         { key = "snipe",    label = "Team",     w = 64,  tip = "Team = Wuber crew in group (1-3) + raid-fill flag. PAPER = crew of 3 on paper but mostly busy/paused/off-list (clickers offline: Wuber parks them busy or drops them, so they are not really taking riders). FULL = 0 free seats (group/raid stuffed). Crew size and verified rank give NO rank boost in current Wuber; a full raid lowers seats and rank. Run /wab snipe for weak-top spots." },
@@ -4029,7 +4020,8 @@ do
                 totalSecs = tonumber(rec.secs) or 0,
                 totalSummons = tonumber(rec.summonTotal) or 0,
                 totalGold = tonumber(rec.goldTotal) or 0,
-                trades = tonumber(rec.tradeCount) or 0,
+                trades = tonumber(rec.verifiedLast) or tonumber(rec.rank) or 0,
+                soldLogged = tonumber(rec.tradeCount) or 0,
                 tradeGold = tonumber(rec.tradeGold) or 0,
                 tradeLast = type(rec.trades) == "table" and rec.trades[#rec.trades] or nil,
                 hourSummons = hb and (tonumber(hb.summons) or 0) or 0,
@@ -4184,12 +4176,12 @@ do
                 end
                 local avgPerH = selRow.trackedHours > 0 and (selRow.totalSummons / selRow.trackedHours) or 0
                 local lt = selRow.tradeLast
-                local lastTxt = lt and string.format("last sale %s > %s %s (%s)",
-                    lt.from or "?", lt.to or "?", fmtCoin(lt.copper or lt.price or 0), Live.FmtDur(lt.dur or 0)) or "no sales yet"
+                local lastTxt = lt and string.format("last verified sale %s %s (%s ago)",
+                    lt.place or lt.to or "?", fmtCoin(lt.copper or lt.price or 0), FmtDur(Max(0, time() - (lt.at or time())))) or "no verified sales logged yet"
                 crewInfo.fs:SetFormattedText(
-                    "%s: %s, %d sum, sold %d (%s), up %s | today %s, %d sum | this hr %d sum / %s | avg %.1f sum/h | top: %s | %s%s",
+                    "%s: %s, %d sum, sold %d verified (%d logged, %s), up %s | today %s, %d sum | this hr %d sum / %s | avg %.1f sum/h | top: %s | %s%s",
                     selRow.name, fmtCoin(selRow.totalGold), selRow.totalSummons,
-                    selRow.trades or 0, fmtCoin(selRow.tradeGold or 0), Live.FmtDur(selRow.totalSecs),
+                    selRow.trades or 0, selRow.soldLogged or 0, fmtCoin(selRow.tradeGold or 0), Live.FmtDur(selRow.totalSecs),
                     fmtCoin(selRow.todayGold), selRow.todaySummons,
                     selRow.hourSummons or 0, fmtCoin(selRow.hourGold or 0), avgPerH, topPlace, lastTxt,
                     (selRow.snipeTag == "PAPER" or selRow.snipeTag == "FULL") and (" | " .. selRow.snipeTag .. ": " .. (selRow.snipeWhy or "")) or "")
@@ -4949,7 +4941,7 @@ do
         { key = "avgS",  label = "Avg S/h", w = 50,  tip = "Avg S/h = total completed summons / tracked online hours (14-day tracked data)." },
         { key = "avgG",  label = "Avg G/h", w = 76,  tip = "Avg G/h = total estimated gold / tracked online hours (14-day tracked data)." },
         { key = "peak",  label = "Peak",    w = 48,  tip = "Peak = best hour: most summons this rider made in a single tracked hour." },
-        { key = "sold",  label = "Sold",    w = 44,  tip = "Sold = successful sales/trades: every time this rider disappears from Wuber's open list and appears open again, counted once (zone + fare at disappearance)." },
+        { key = "sold",  label = "Sold",    w = 44,  tip = "Sold = Wuber's verified summons count for this rider (the 'N verified summons' in Wuber's tooltip). Each increase = one rider who asked through Wuber and arrived by this rider's summon; logged with the zone and fare at that moment." },
     }
     local RLOC_COLS = {
         { key = "place",  label = "Location",      w = 176, tip = "Location / destination." },
@@ -5012,7 +5004,8 @@ do
                 goldH = hb and (tonumber(hb.gold) or 0) or 0,
                 prevS = hbPrev and (tonumber(hbPrev.summons) or 0) or 0,
                 avgS = avgS, avgG = avgG, peak = peak,
-                sold = tonumber(rec.tradeCount) or 0,
+                sold = tonumber(rec.verifiedLast) or tonumber(rec.rank) or 0,
+                soldLogged = tonumber(rec.tradeCount) or 0,
                 tradeGold = tonumber(rec.tradeGold) or 0,
                 tradeLast = type(rec.trades) == "table" and rec.trades[#rec.trades] or nil,
                 paidGold = pd and pd.gold or 0, paidN = pd and pd.n or 0,
@@ -5112,7 +5105,7 @@ do
         ridersRec = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
         ridersRec:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -22)
         Tip(ridersRec, "Riders overview", "Tracked riders, how many are online, locations with data and exact paid rides seen via Customers.")
-        ridersTitle = NewLabel(p, "RIDERS  |  S/h + G/h = this hour  |  Avg = per hour online  |  Peak = best hour  |  Sold = disappear > return trades  |  click a row for the hourly chart", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        ridersTitle = NewLabel(p, "RIDERS  |  S/h + G/h = this hour  |  Avg = per hour online  |  Peak = best hour  |  Sold = Wuber verified summons  |  click a row for the hourly chart", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
         ridersTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -42)
         Tip(ridersTitle, "Riders", "Per-rider summons and gold this hour, averages per hour online, and peak hour. Click a row to draw that rider's last-12-hours summons chart. Hover short column names for definitions.")
         ridersGrid = MakeGrid(p, RIDER_COLS, 6, nil, function(key)
@@ -5221,13 +5214,13 @@ do
             local selRow = Riders.selRow
             if selRow then
                 local lt = selRow.tradeLast
-                local lastTxt = lt and string.format("last sale %s > %s %s (%s)",
-                    lt.from or "?", lt.to or "?", fmtCoin(lt.copper or lt.price or 0), Live.FmtDur(lt.dur or 0)) or "no sales yet"
+                local lastTxt = lt and string.format("last verified sale %s %s (%s ago)",
+                    lt.place or lt.to or "?", fmtCoin(lt.copper or lt.price or 0), FmtDur(Max(0, time() - (lt.at or time())))) or "no verified sales logged yet"
                 ridersInfo.fs:SetFormattedText(
-                    "%s @ %s: this hour %d sum / %s | paid: %s (%d) | sold %d (%s) | %s | avg %.1f sum/h, %s/h",
+                    "%s @ %s: this hour %d sum / %s | paid: %s (%d) | sold %d verified (%d logged, %s) | %s | avg %.1f sum/h, %s/h",
                     selRow.name, selRow.dest or "?", selRow.sumH or 0, fmtCoin(selRow.goldH),
                     fmtCoin(selRow.paidGold or 0), selRow.paidN or 0,
-                    selRow.sold or 0, fmtCoin(selRow.tradeGold or 0), lastTxt,
+                    selRow.sold or 0, selRow.soldLogged or 0, fmtCoin(selRow.tradeGold or 0), lastTxt,
                     selRow.avgS or 0, fmtCoin(selRow.avgG or 0))
                 ridersGraphLbl.fs:SetFormattedText("SUMMONS PER HOUR - LAST 12 HOURS - %s", selRow.name)
                 local series = {}

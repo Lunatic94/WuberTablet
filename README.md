@@ -55,55 +55,26 @@ de-duplicates the two:
 > that a rider reports; seat cycles catch non-app rides heuristically. Treat other drivers'
 > gold and summon counts as strong estimates, not a receipt. Your own drive log is exact.
 
-### Sales / trades tracking (v1.5.4)
+### Sold summons — Wuber verified summons (v1.5.7)
 
-Wuber does not broadcast other drivers' customer lists or trades, so v1.5.4 adds a per-driver
-**Sold** counter using the open-list cycle as the sale signal:
+Sold is no longer guessed from drivers appearing/disappearing on Wuber's list (that fired on
+price changes, pauses and relogs). It now comes straight from **Wuber's own verified-summon
+counter** — the `N verified summons` Wuber shows when you hover a rider (driver beacon field 22,
+`d.rank`):
 
-- **Disappear** — driver was `open` on Wuber's list, then left the open list: became `busy`
-  (got a customer), `paused`, or vanished from the driver rows (offline/expired).
-- **Reappear** — driver shows up `open` again within **1 hour**. That counts as **1 successful
-  sale/trade** for that driver.
-- **What is saved** — each trade keeps: driver, time, **from zone** (where he was when he
-  disappeared), **to zone** (where he reappeared), fare seen at disappearance (0 for
-  guild-house/free rides), how long the gap lasted, and why he left (`busy` / `paused` /
-  `offline`).
-- **Where to see it** — Crew and Riders tabs both have a sortable **Sold** column; selecting a
-  driver shows total `sold N (trade gold)` and the last sale `from > to fare (gap)`. Run
-  `/wab trades` for the leaderboard + recent sales, or `/wab trades <driver>` for that
-  driver's last 20 sales.
-- **Persistence** — last 40 trades per driver and last 200 global trades are saved in
-  `WuberAbuseDB.track` (14-day retention). Trades are tracked separately from `Sum` / `Gold`
-  so the existing verified-rank + seat-cycle estimates are not double-counted.
-
-> Trade detection is a heuristic: a driver who pauses or disconnects for a few minutes and
-> reopens is counted as one sale. The log shows the reason and gap duration so you can tell a
-> real ride from a break.
-
-### Snipe / paper-tiger crews (v1.5.5)
-
-Investigated against Wuber's own sort (`Net/DriverList.lua`): the rider-facing order is
-**standing** (open → busy → paused, first-hand before told) → guild-house/WUBER HOUR → fare
-weighted **+15% per rider ahead/queued** → a per-rider hash tiebreak. **Crew size (`team`)
-and verified rank decide nothing**, and stuffing the raid with extra accounts *hurts*:
-`seats = maxGroup - groupSize - invited`, so a full raid broadcasts **0 seats = busy and not
-free**. A crew whose clickers are offline is worse: Wuber beacons it `busy` forever
-(parked) or drops it from the list entirely.
-
-v1.5.5 therefore hunts the inverse — teams that look strong on paper but are not taking riders:
-
-- **Crew tab `Team` column** — `PAPER` (crew of 3, mostly busy/paused or last seen busy then
-  off-list: clickers likely offline), `FULL` (0 free seats: group/raid stuffed), `CREW3` /
-  `CREW2` (real crew in group, throughput only). Sortable; the driver detail line explains why.
-- **`/wab snipe`** — per-place weak-#1 scan using Wuber's own `OpenFor` order (top driver not
-  free now, or flagged) plus the current paper-tiger/full-raid list.
-
-To take #1 **without extra accounts**, use the levers Wuber actually sorts by: be `open` and
-heard first-hand, keep `seats > 0` with **0 ahead / 0 queued**, price at the place's lowest
-*close* fare (Wuber shares close fares in turns — no need to undercut), stay at **one place**
-(roaming drivers get demoted to paused), and keep the fare steady (price rises settle in slowly).
-
----
+- **Sold** column (Crew + Riders) = the driver's lifetime verified summons count, exactly what
+  Wuber's tooltip shows.
+- **Every increase** of that counter = one rider who asked through Wuber and arrived by this
+  driver's summon → logged as one verified sale with the driver, the location where it was
+  observed, the fare at that moment and the gold (`guild-house` free rides count as a sale but
+  0 gold).
+- **First sighting** only stores the baseline, so a driver's lifetime count is never added as
+  new sales; after that, increases count (even if the driver was briefly out of range).
+- **Where to see it** — sortable **Sold** column on Crew and Riders; selecting a driver shows
+  `sold N verified (M logged while tracking, gold)` plus the last verified sale. `/wab trades`
+  prints the leaderboard and recent verified sales, `/wab trades <driver>` his last 20.
+- **Persistence** — last 40 logged sales per driver and last 200 global sales in
+  `WuberAbuseDB.track` (14-day retention). Old guessed sales were cleared once by schema 3.
 
 ## What it does
 
@@ -146,8 +117,8 @@ heard first-hand, keep `seats > 0` with **0 ahead / 0 queued**, price at the pla
   level 1 character — no need to be a driver or to have the window open.
 - **Driver tracking (Crew tab)**: per driver, persisted across logout/login: uptime, time per
   place, estimated completed summons (verified rank deltas + pending seat cycles, de-duplicated),
-  estimated gold (summons x fare at completion; guild-house rides 0) and **Sold** trades
-  (open-list disappear > return cycles with from/to zone, fare and gap). Sort by gold, summons,
+  estimated gold (summons x fare at completion; guild-house rides 0) and **Sold** verified
+  summons (Wuber verified-summon counter, with logged verified sales and fare). Sort by gold, summons,
   sold, uptime, price, etc. Click a driver row to see a 14-day gold-per-day chart and
   all-time/today details plus the last sale. Full 14-day daily history is saved too.
 - **Best spot & hours (Spots tab)**: aggregates orders, drivers, waiting, bounty and fares by
@@ -156,7 +127,7 @@ heard first-hand, keep `seats > 0` with **0 ahead / 0 queued**, price at the pla
   otherwise estimates gold/hour = demand/hour x fare / drivers. Shows the current best spot, best
   3 hours for the selected place, a 24-hour gold/hour curve, and your own gold tracker (see below).
 - **Riders tab (`/wab riders`)**: recommended location right now + per-rider summons/hour,
-  gold/hour and **Sold** trades (this hour, average per hour online, best hour, last sale
+  gold/hour and **Sold** verified summons (this hour, average per hour online, best hour, last sale
   zone-to-zone), a 12-hour summons-per-hour chart for the selected rider, and a locations
   overview (drivers, asks/h, fare, observed summons/h and gold/h from tracked riders, estimated
   gold/h per driver, best hour). Click a location row to select it in Spots.
@@ -223,8 +194,8 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 /wab invite             pull names from all sources into the queue
 /wab live               open the Live tab (drivers + places + graph)
 /wab crew               open the Crew tab (driver gold/summons/uptime + chart)
-/wab riders | recommend open the Riders tab (summons/hour + Sold trades + best locations window)
-/wab trades [driver]   print sales leaderboard + recent sales (or one driver's last 20 sales)
+/wab riders | recommend open the Riders tab (summons/hour + Sold verified summons + best locations window)
+/wab trades [driver]   print verified-sales leaderboard + recent sales (or one driver's last 20)
 /wab customers | cust   open the Customers tab (live status + paid history)
 /wab spots | best       open the Spots tab (best place, best hours, your gold)
 /wab places             print top places with orders/competition/demand
@@ -282,7 +253,7 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 
 ### Crew
 - Every driver Wuber has heard, online or offline, with tracked totals: uptime, estimated
-  summons, estimated gold, sold trades, last location, price, queue and last seen.
+  summons, estimated gold, sold verified summons, last location, price, queue and last seen.
 - 7 visible rows, scroll with mouse wheel. Click a header to sort by **gold, summons, uptime**,
   name, location, state, price or seen.
 - Click a row to select that driver: detail line (all-time + today: gold, summons, uptime, top
@@ -294,7 +265,7 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 - Top lines: **BEST SPOT NOW** (est gold/h per driver, drivers, ask/h, fare) and the top rider
   this hour.
 - **RIDERS** grid (6 visible rows, sortable): Rider, Location, St, S/h (summons this hour),
-  G/h (gold this hour), Avg S/h, Avg G/h, Peak (best hour), Sold (disappear > return trades).
+  G/h (gold this hour), Avg S/h, Avg G/h, Peak (best hour), Sold (Wuber verified summons).
   Click a row for the driver's last-12-hours summons bar chart, exact paid-customer totals and
   last sale zone/fare/gap.
 - **LOCATIONS OVERVIEW** grid: Location, Drv, Ask/h, Fare, Sum/h, Gold/h (observed tracked
