@@ -28,7 +28,7 @@ gmatch        = _G.gmatch        or string.gmatch
 tinsert       = _G.tinsert       or table.insert
 tremove       = _G.tremove       or table.remove
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.3"
+WA.Name, WA.Version = ADDON_NAME, "1.5.4"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -2378,8 +2378,9 @@ do
         { "/wab live       - drivers online + places + orders/hour graph" },
         { "/wab places     - print top places (orders, competition, demand)" },
         { "/wab drivers    - print drivers online grouped by location" },
-        { "/wab crew       - driver gold/summons/uptime table + gold chart" },
-        { "/wab riders     - per-driver summons/hour + best locations window" },
+        { "/wab crew       - driver gold/summons/sold/uptime table + gold chart" },
+        { "/wab riders     - per-driver summons/hour + Sold trades + best locations" },
+        { "/wab trades [n] - sales leaderboard + recent disappear>return trades" },
         { "/wab customers  - live summon customers (status) + paid history" },
         { "/wab spots      - best place + best gold/hour recommendations" },
         { " " },
@@ -3249,6 +3250,64 @@ do
         end
         if #Live.drivers == 0 then WA.Print("  none heard yet - Wuber has to be loaded") end
     end
+
+    function Live.PrintTrades(arg)
+        local tr = Live.Track()
+        if not tr then WA.Print("no tracking data yet") return end
+        local want = strlower(tostring(arg or ""))
+        local recs = {}
+        for k, rec in pairs(tr.drivers) do
+            if type(rec) == "table" and (tonumber(rec.tradeCount) or 0) > 0 then
+                recs[#recs + 1] = { key = k, name = rec.name or tostring(k), rec = rec }
+            end
+        end
+        table.sort(recs, function(a, b)
+            local na, nb = tonumber(a.rec.tradeCount) or 0, tonumber(b.rec.tradeCount) or 0
+            if na == nb then return tostring(a.name) < tostring(b.name) end
+            return na > nb
+        end)
+        if want == "" then
+            WA.Print("trades / sales (driver disappears from Wuber open list, then appears open again = 1 sale):")
+            for i = 1, Min(12, #recs) do
+                local r = recs[i].rec
+                local lt = type(r.trades) == "table" and r.trades[#r.trades] or nil
+                WA.Print(string.format("  %-16s sold %-4d gold %s%s",
+                    recs[i].name, tonumber(r.tradeCount) or 0, fmtCoin(r.tradeGold or 0),
+                    lt and string.format(" | last: %s > %s %s (%s ago, gone %s)", lt.from or "?", lt.to or "?",
+                        fmtCoin(lt.copper or lt.price or 0), FmtDur(Max(0, time() - (lt.at or time()))), FmtDur(lt.dur or 0)) or ""))
+            end
+            if #recs == 0 then WA.Print("  no sales yet - leave the client online while Wuber runs") end
+            WA.Print("recent sales:")
+            local list = type(tr.trades) == "table" and tr.trades or {}
+            for i = Max(1, #list - 14), #list do
+                local e = list[i]
+                if type(e) == "table" then
+                    WA.Print(string.format("  %s  %-14s %s > %s  %s  gone %s (%s)",
+                        date("%d %b %H:%M", tonumber(e.at) or time()), e.name or "?",
+                        e.from or "?", e.to or "?", fmtCoin(e.copper or e.price or 0),
+                        FmtDur(e.dur or 0), e.why or "?"))
+                end
+            end
+            if #list == 0 then WA.Print("  none yet") end
+        else
+            local found
+            for _, r in ipairs(recs) do
+                if strlower(tostring(r.name)):find(want, 1, true) then found = r break end
+            end
+            if not found then WA.Print("no sales for driver matching: " .. tostring(arg or "")) return end
+            local rec = found.rec
+            WA.Print(string.format("%s: sold %d, trade gold %s", found.name, tonumber(rec.tradeCount) or 0, fmtCoin(rec.tradeGold or 0)))
+            local list = type(rec.trades) == "table" and rec.trades or {}
+            for i = #list, Max(1, #list - 19), -1 do
+                local e = list[i]
+                if type(e) == "table" then
+                    WA.Print(string.format("  %s  %s > %s  %s  gone %s (%s)",
+                        date("%d %b %H:%M", tonumber(e.at) or time()), e.from or "?", e.to or "?",
+                        fmtCoin(e.copper or e.price or 0), FmtDur(e.dur or 0), e.why or "?"))
+                end
+            end
+        end
+    end
 end
 
 --=======================================================================
@@ -3363,9 +3422,47 @@ do
             AddSummon(rec, k, tr, 1, price, nowE, "seat", p.place)
             AddEvent(rec, nowE, "seat")
         end
+
+        -- Trade tracking: a driver leaves Wuber's open list (busy with a customer, paused,
+        -- or gone from the beacons), then appears open again. Each return inside the window
+        -- is one successful sale/trade, saved with the zone and fare where he disappeared.
+        local SALE_MIN_GAP, SALE_MAX_GAP = 5, 3600
+        local function AddTrade(rec, k, tr, nowE, gone, toPlace, toPrice, dur)
+            dur = floor(tonumber(dur) or 0)
+            local fromPlace = (type(gone.place) == "string" and gone.place ~= "") and gone.place or "?"
+            local toP = (type(toPlace) == "string" and toPlace ~= "") and toPlace or fromPlace
+            local copper = tonumber(gone.price)
+            if copper == nil or (copper <= 0 and gone.guild ~= true) then copper = tonumber(toPrice) or 0 end
+            copper = Max(0, floor(copper))
+            local row = { at = nowE, from = fromPlace, to = toP, place = toP,
+                          price = copper, copper = copper, dur = dur, why = gone.state or "gone" }
+            rec.trades = type(rec.trades) == "table" and rec.trades or {}
+            rec.trades[#rec.trades + 1] = row
+            while #rec.trades > 40 do tremove(rec.trades, 1) end
+            rec.tradeCount = (tonumber(rec.tradeCount) or 0) + 1
+            rec.tradeGold = (tonumber(rec.tradeGold) or 0) + copper
+            local dk = date("%Y%m%d", nowE)
+            local dd = rec.days[dk]
+            if type(dd) ~= "table" then dd = { secs = 0, open = 0, summons = 0, gold = 0 }; rec.days[dk] = dd end
+            dd.trades = (tonumber(dd.trades) or 0) + 1
+            dd.tradeGold = (tonumber(dd.tradeGold) or 0) + copper
+            local hk = floor(nowE / 3600)
+            rec.hours = type(rec.hours) == "table" and rec.hours or {}
+            local hb = rec.hours[hk]
+            if type(hb) ~= "table" then hb = { summons = 0, gold = 0 }; rec.hours[hk] = hb end
+            hb.trades = (tonumber(hb.trades) or 0) + 1
+            hb.tradeGold = (tonumber(hb.tradeGold) or 0) + copper
+            tr.trades = type(tr.trades) == "table" and tr.trades or {}
+            local g = { at = nowE, key = k, name = rec.name, from = fromPlace, to = toP,
+                        place = toP, price = copper, copper = copper, dur = dur, why = row.why }
+            tr.trades[#tr.trades + 1] = g
+            while #tr.trades > 200 do tremove(tr.trades, 1) end
+            return row
+        end
         local list = (W and type(W.drivers) == "table") and W.drivers or {}
         local nowE = time()
         local dayKey = date("%Y%m%d", nowE)
+        local seenKeys = {}
         for key, d in pairs(list) do
             if type(d) == "table" and type(d.name) == "string" then
                 local k = d.key or key
@@ -3375,17 +3472,19 @@ do
                     tr.drivers[k] = rec
                 end
                 rec.name = d.name
-                local gap = rec._seenAt and (nowE - rec._seenAt) or 999
-                if gap > 15 then rec.prev = nil end
-                if gap > 60 then rec.pending = nil; rec.events = nil end
-                if gap > 300 then rec.rank = nil end
+                seenKeys[k] = true
+                local oldPlace, oldFare, oldGuild = rec.lastPlace, rec.lastFare, rec.lastGuild
+                local sinceSeen = rec._seenAt and (nowE - rec._seenAt) or 999
+                if sinceSeen > 15 then rec.prev = nil end
+                if sinceSeen > 60 then rec.pending = nil; rec.events = nil end
+                if sinceSeen > 300 then rec.rank = nil end
                 rec.lastSeen = nowE
                 if type(d.dest) == "string" and d.dest ~= "" then rec.lastPlace = d.dest end
                 rec.lastPrice = Live.PriceOf(W, d)
                 local st = (d.state == "open" or d.state == "busy" or d.state == "paused") and d.state or "paused"
                 rec.lastState = st
 
-                local dt = (gap > 0 and gap <= 15) and gap or 0
+                local dt = (sinceSeen > 0 and sinceSeen <= 15) and sinceSeen or 0
                 rec._seenAt = nowE
 
                 local dd = rec.days[dayKey]
@@ -3410,6 +3509,31 @@ do
                 end
 
                 local price = (d.guildHouse == true) and 0 or Max(0, floor(tonumber(rec.lastPrice) or 0))
+                rec.lastFare = price
+                rec.lastGuild = (d.guildHouse == true) or nil
+
+                -- trade presence: open list -> disappears (busy/paused/offline) -> open again = 1 sale
+                if st == "open" then
+                    if rec.listed ~= true then
+                        local sg = rec.saleGap
+                        if type(sg) == "table" then
+                            local dur = nowE - (tonumber(sg.at) or nowE)
+                            if dur >= SALE_MIN_GAP and dur <= SALE_MAX_GAP then
+                                AddTrade(rec, k, tr, nowE, sg, rec.lastPlace, price, dur)
+                            end
+                            rec.saleGap = nil
+                        end
+                        rec.listed = true
+                    end
+                else
+                    if rec.listed == true then
+                        rec.listed = false
+                        rec.saleGap = { at = nowE, place = oldPlace or rec.lastPlace, price = oldFare, state = st, guild = oldGuild }
+                    elseif type(rec.saleGap) == "table" and nowE - (tonumber(rec.saleGap.at) or nowE) > SALE_MAX_GAP then
+                        rec.saleGap = nil
+                    end
+                end
+
                 local seats = tonumber(d.seats)
                 local prev = rec.prev
 
@@ -3497,8 +3621,32 @@ do
             end
         end
 
+        -- drivers that left Wuber's driver list entirely (offline/expired): start their sale gap
+        for k, rec in pairs(tr.drivers) do
+            if type(rec) == "table" and not seenKeys[k] then
+                if rec.listed == true then
+                    rec.listed = false
+                    local last = tonumber(rec.lastSeen) or 0
+                    if nowE - last <= 60 then
+                        rec.saleGap = { at = nowE, place = rec.lastPlace, price = rec.lastFare, state = "offline", guild = rec.lastGuild }
+                    else
+                        rec.saleGap = nil
+                    end
+                elseif type(rec.saleGap) == "table" and nowE - (tonumber(rec.saleGap.at) or nowE) > SALE_MAX_GAP then
+                    rec.saleGap = nil
+                end
+            end
+        end
+
         -- prune: 14 days of daily history, forget drivers gone 60+ days
         local dayCut = tonumber(date("%Y%m%d", nowE - 14 * 86400)) or 0
+        if type(tr.trades) == "table" then
+            local cutT = nowE - 14 * 86400
+            for i = #tr.trades, 1, -1 do
+                local e = tr.trades[i]
+                if type(e) ~= "table" or (tonumber(e.at) or 0) < cutT then tremove(tr.trades, i) end
+            end
+        end
         local goneCut = nowE - 60 * 86400
         local hourCut = floor(nowE / 3600) - 14 * 24
         if type(tr.placeHour) == "table" then
@@ -3677,6 +3825,7 @@ do
         { key = "sumHour",  label = "S/h",      w = 46,  tip = "S/h = completed summons in the current hour (Wuber verified-rank + seat-cycle union)." },
         { key = "uptime",   label = "Up",       w = 54,  tip = "Up = tracked uptime (total time this driver was seen online)." },
         { key = "summons",  label = "Sum",      w = 40,  tip = "Sum = completed summons: Wuber verified-rank increases merged with seat-cycle completions (declined invites ignored, verified rides never double counted)." },
+        { key = "trades",   label = "Sold",     w = 44,  tip = "Sold = successful sales/trades: every time this driver disappears from Wuber's open list (gets a customer / busy, pauses or logs off) and appears open again, counted once with the zone and fare seen at disappearance." },
         { key = "gold",     label = "Gold",     w = 84,  tip = "Gold = estimated earnings: completed summons x fare seen when each summon completed (guild-house free rides count 0)." },
         { key = "seen",     label = "Seen",     w = 42,  tip = "Seen = how long ago this driver was last heard." },
     }
@@ -3714,7 +3863,7 @@ do
             if not seen[k] then keys[#keys + 1] = k; seen[k] = true end
         end
         local rows = {}
-        local onlineN, tGold, tSum, tSec, dGold, dSum, dSec = 0, 0, 0, 0, 0, 0, 0
+        local onlineN, tGold, tSum, tSec, dGold, dSum, dSec, tTrades, tTradeGold = 0, 0, 0, 0, 0, 0, 0, 0, 0
         for _, k in ipairs(keys) do
             local rec = (tr and tr.drivers[k]) or {}
             local od = online[k]
@@ -3738,6 +3887,9 @@ do
                 totalSecs = tonumber(rec.secs) or 0,
                 totalSummons = tonumber(rec.summonTotal) or 0,
                 totalGold = tonumber(rec.goldTotal) or 0,
+                trades = tonumber(rec.tradeCount) or 0,
+                tradeGold = tonumber(rec.tradeGold) or 0,
+                tradeLast = type(rec.trades) == "table" and rec.trades[#rec.trades] or nil,
                 hourSummons = hb and (tonumber(hb.summons) or 0) or 0,
                 hourGold = hb and (tonumber(hb.gold) or 0) or 0,
                 trackedHours = hCount,
@@ -3748,6 +3900,7 @@ do
             if row.online then onlineN = onlineN + 1 end
             tGold, tSum, tSec = tGold + row.totalGold, tSum + row.totalSummons, tSec + row.totalSecs
             dGold, dSum, dSec = dGold + row.todayGold, dSum + row.todaySummons, dSec + row.todaySecs
+            tTrades, tTradeGold = tTrades + row.trades, tTradeGold + row.tradeGold
         end
         local sortKey = Crew.sort
         local function val(r)
@@ -3758,6 +3911,7 @@ do
             elseif sortKey == "sumHour" then return r.hourSummons
             elseif sortKey == "uptime" then return r.totalSecs
             elseif sortKey == "summons" then return r.totalSummons
+            elseif sortKey == "trades" then return r.trades
             elseif sortKey == "seen" then return r.ago or 1e12
             end
             return r.totalGold
@@ -3771,7 +3925,8 @@ do
         end)
         Crew.rows = rows
         Crew.total = { online = onlineN, gold = tGold, summons = tSum, secs = tSec,
-                       dGold = dGold, dSummons = dSum, dSecs = dSec }
+                       dGold = dGold, dSummons = dSum, dSecs = dSec,
+                       trades = tTrades, tradeGold = tTradeGold }
         local okSel = false
         for _, r in ipairs(rows) do if r.key == Crew.sel then okSel = true break end end
         if not okSel then Crew.sel = rows[1] and rows[1].key or nil end
@@ -3847,8 +4002,9 @@ do
                 row.fs[5]:SetText((e.hourSummons or 0) > 0 and tostring(e.hourSummons) or "-")
                 row.fs[6]:SetText(Live.FmtDur(e.totalSecs))
                 row.fs[7]:SetText(tostring(e.totalSummons or 0))
-                row.fs[8]:SetText((e.totalGold or 0) > 0 and fmtCoin(e.totalGold) or "-")
-                row.fs[9]:SetText(e.online and fmtAgo(e.ago) or "-")
+                row.fs[8]:SetText((e.trades or 0) > 0 and tostring(e.trades) or "-")
+                row.fs[9]:SetText((e.totalGold or 0) > 0 and fmtCoin(e.totalGold) or "-")
+                row.fs[10]:SetText(e.online and fmtAgo(e.ago) or "-")
                 row:Show()
                 used = i
             end
@@ -3872,11 +4028,15 @@ do
                     end
                 end
                 local avgPerH = selRow.trackedHours > 0 and (selRow.totalSummons / selRow.trackedHours) or 0
+                local lt = selRow.tradeLast
+                local lastTxt = lt and string.format("last sale %s > %s %s (%s)",
+                    lt.from or "?", lt.to or "?", fmtCoin(lt.copper or lt.price or 0), Live.FmtDur(lt.dur or 0)) or "no sales yet"
                 crewInfo.fs:SetFormattedText(
-                    "%s: %s, %d sum, up %s | today %s, %d sum | this hr %d sum / %s | avg %.1f sum/h | top: %s",
-                    selRow.name, fmtCoin(selRow.totalGold), selRow.totalSummons, Live.FmtDur(selRow.totalSecs),
+                    "%s: %s, %d sum, sold %d (%s), up %s | today %s, %d sum | this hr %d sum / %s | avg %.1f sum/h | top: %s | %s",
+                    selRow.name, fmtCoin(selRow.totalGold), selRow.totalSummons,
+                    selRow.trades or 0, fmtCoin(selRow.tradeGold or 0), Live.FmtDur(selRow.totalSecs),
                     fmtCoin(selRow.todayGold), selRow.todaySummons,
-                    selRow.hourSummons or 0, fmtCoin(selRow.hourGold or 0), avgPerH, topPlace)
+                    selRow.hourSummons or 0, fmtCoin(selRow.hourGold or 0), avgPerH, topPlace, lastTxt)
                 crewGraphLbl.fs:SetFormattedText("GOLD PER DAY (est, last 14 days) - %s", selRow.name)
                 local series = {}
                 local nowE = time()
@@ -4633,6 +4793,7 @@ do
         { key = "avgS",  label = "Avg S/h", w = 50,  tip = "Avg S/h = total completed summons / tracked online hours (14-day tracked data)." },
         { key = "avgG",  label = "Avg G/h", w = 76,  tip = "Avg G/h = total estimated gold / tracked online hours (14-day tracked data)." },
         { key = "peak",  label = "Peak",    w = 48,  tip = "Peak = best hour: most summons this rider made in a single tracked hour." },
+        { key = "sold",  label = "Sold",    w = 44,  tip = "Sold = successful sales/trades: every time this rider disappears from Wuber's open list and appears open again, counted once (zone + fare at disappearance)." },
     }
     local RLOC_COLS = {
         { key = "place",  label = "Location",      w = 176, tip = "Location / destination." },
@@ -4695,6 +4856,9 @@ do
                 goldH = hb and (tonumber(hb.gold) or 0) or 0,
                 prevS = hbPrev and (tonumber(hbPrev.summons) or 0) or 0,
                 avgS = avgS, avgG = avgG, peak = peak,
+                sold = tonumber(rec.tradeCount) or 0,
+                tradeGold = tonumber(rec.tradeGold) or 0,
+                tradeLast = type(rec.trades) == "table" and rec.trades[#rec.trades] or nil,
                 paidGold = pd and pd.gold or 0, paidN = pd and pd.n or 0,
             }
         end
@@ -4707,6 +4871,7 @@ do
             if sortKey == "avgS" then return r.avgS end
             if sortKey == "avgG" then return r.avgG end
             if sortKey == "peak" then return r.peak end
+            if sortKey == "sold" then return r.sold end
             return r.goldH
         end
         table.sort(rows, function(a, b)
@@ -4791,7 +4956,7 @@ do
         ridersRec = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
         ridersRec:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -22)
         Tip(ridersRec, "Riders overview", "Tracked riders, how many are online, locations with data and exact paid rides seen via Customers.")
-        ridersTitle = NewLabel(p, "RIDERS  |  S/h + G/h = this hour  |  Avg = per hour online  |  Peak = best hour  |  click a row for the hourly chart", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        ridersTitle = NewLabel(p, "RIDERS  |  S/h + G/h = this hour  |  Avg = per hour online  |  Peak = best hour  |  Sold = disappear > return trades  |  click a row for the hourly chart", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
         ridersTitle:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -42)
         Tip(ridersTitle, "Riders", "Per-rider summons and gold this hour, averages per hour online, and peak hour. Click a row to draw that rider's last-12-hours summons chart. Hover short column names for definitions.")
         ridersGrid = MakeGrid(p, RIDER_COLS, 6, nil, function(key)
@@ -4890,6 +5055,7 @@ do
                 row.fs[6]:SetText(string.format("%.1f", e.avgS or 0))
                 row.fs[7]:SetText((e.avgG or 0) > 0 and fmtCoin(e.avgG) or "-")
                 row.fs[8]:SetText((e.peak or 0) > 0 and tostring(e.peak) or "-")
+                row.fs[9]:SetText((e.sold or 0) > 0 and tostring(e.sold) or "-")
                 row:Show()
                 used = i
             end
@@ -4898,10 +5064,14 @@ do
 
             local selRow = Riders.selRow
             if selRow then
+                local lt = selRow.tradeLast
+                local lastTxt = lt and string.format("last sale %s > %s %s (%s)",
+                    lt.from or "?", lt.to or "?", fmtCoin(lt.copper or lt.price or 0), Live.FmtDur(lt.dur or 0)) or "no sales yet"
                 ridersInfo.fs:SetFormattedText(
-                    "%s @ %s: this hour %d sum / %s | last hour %d sum | paid customers: %s (%d) | avg %.1f sum/h, %s/h",
+                    "%s @ %s: this hour %d sum / %s | paid: %s (%d) | sold %d (%s) | %s | avg %.1f sum/h, %s/h",
                     selRow.name, selRow.dest or "?", selRow.sumH or 0, fmtCoin(selRow.goldH),
-                    selRow.prevS or 0, fmtCoin(selRow.paidGold or 0), selRow.paidN or 0,
+                    fmtCoin(selRow.paidGold or 0), selRow.paidN or 0,
+                    selRow.sold or 0, fmtCoin(selRow.tradeGold or 0), lastTxt,
                     selRow.avgS or 0, fmtCoin(selRow.avgG or 0))
                 ridersGraphLbl.fs:SetFormattedText("SUMMONS PER HOUR - LAST 12 HOURS - %s", selRow.name)
                 local series = {}
@@ -4953,9 +5123,9 @@ do
                 Riders.best or "-", #Riders.rows))
             for i = 1, Min(10, #Riders.rows) do
                 local e = Riders.rows[i]
-                WA.Print(string.format("  %-16s @ %-18s %-8s | this hr %d sum %s | avg %.1f sum/h %s/h | peak %d/h",
+                WA.Print(string.format("  %-16s @ %-18s %-8s | this hr %d sum %s | avg %.1f sum/h %s/h | peak %d/h | sold %d",
                     e.name or "?", e.dest or "-", e.online and (e.state or "?") or "offline",
-                    e.sumH or 0, fmtCoin(e.goldH), e.avgS or 0, fmtCoin(e.avgG), e.peak or 0))
+                    e.sumH or 0, fmtCoin(e.goldH), e.avgS or 0, fmtCoin(e.avgG), e.peak or 0, e.sold or 0))
             end
             if #Riders.locs > 0 then
                 WA.Print("  locations:")
@@ -5165,7 +5335,8 @@ SlashCmdList["WUBERABUSE"] = function(msg)
     if cmd == "customers" or cmd == "cust" then frame:Show(); ShowTab("Customers"); UI.Refresh(); return end
     if cmd == "places"  then Live.PrintPlaces() return end
     if cmd == "drivers" then Live.PrintDrivers() return end
-    WA.Print("commands: on off scan probe detect go now invite live crew riders customers spots best places drivers record play reset")
+    if cmd == "trades" or cmd == "sales" then Live.PrintTrades(arg) return end
+    WA.Print("commands: on off scan probe detect go now invite live crew riders customers spots best places drivers trades record play reset")
 end
 
 ---------------------------------------------------------------- init
