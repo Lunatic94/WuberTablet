@@ -55,7 +55,7 @@ de-duplicates the two:
 > that a rider reports; seat cycles catch non-app rides heuristically. Treat other drivers'
 > gold and summon counts as strong estimates, not a receipt. Your own drive log is exact.
 
-### Sold summons — Wuber verified summons (v1.5.7)
+### Sold summons — Wuber verified summons (v1.5.7, per-sale rows in v1.6.0)
 
 Sold is no longer guessed from drivers appearing/disappearing on Wuber's list (that fired on
 price changes, pauses and relogs). It now comes straight from **Wuber's own verified-summon
@@ -73,8 +73,14 @@ counter** — the `N verified summons` Wuber shows when you hover a rider (drive
 - **Where to see it** — sortable **Sold** column on Crew and Riders; selecting a driver shows
   `sold N verified (M logged while tracking, gold)` plus the last verified sale. `/wt trades`
   prints the leaderboard and recent verified sales, `/wt trades <driver>` his last 20.
-- **Persistence** — last 40 logged sales per driver and last 200 global sales in
+- **Persistence** — last 40 logged sales per driver and last 1000 global sales in
   `WuberTabletDB.track` (14-day retention). Old guessed sales were cleared once by schema 3.
+- **Verified tab (v1.6.0)** — every verified summon as its own row: **When** (timestamp the
+  counter increase was sampled, ~5s accuracy), **Driver**, **Customer**, **Place**, **Fare**,
+  **Gold**, **#** (driver's verified count after that sale). Sortable on every column. Customer
+  nickname is filled for **your own** driver queue (Wuber shows rider names only to the driver);
+  other drivers show `-` because Wuber's beacon only broadcasts the lifetime count, never rider
+  names. `/wt verified` opens the tab, `/wt verifiedprint` prints recent rows.
 
 ## What it does
 
@@ -196,6 +202,8 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 /wt crew               open the Crew tab (driver gold/summons/uptime + chart)
 /wt riders | recommend open the Riders tab (summons/hour + Sold verified summons + best locations window)
 /wt trades [driver]   print verified-sales leaderboard + recent sales (or one driver's last 20)
+/wt verified           open the Verified tab (one row per verified summon: time, driver, customer, place, fare, gold)
+/wt verifiedprint      print recent verified-summon rows to chat
 /wt customers | cust   open the Customers tab (live status + paid history)
 /wt spots | best       open the Spots tab (best place, best hours, your gold)
 /wt places             print top places with orders/competition/demand
@@ -270,6 +278,15 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
   last sale zone/fare/gap.
 - **LOCATIONS OVERVIEW** grid: Location, Drv, Ask/h, Fare, Sum/h, Gold/h (observed tracked
   riders), Est g/h/driver and Best hr. The top row is the recommended spot.
+
+### Verified
+- **VERIFIED SUMMONS** grid (fits tablet height, sortable on every column): When, Driver,
+  Customer, Place, Fare, Gold, # (verified count after the sale). One row per increase of a
+  driver's Wuber verified-summon counter (the tooltip's `N verified summons`). Top line shows
+  total logged, today's rows/gold, all-time gold and driver count.
+- Customer nickname is known only for your own driver sales; Wuber never broadcasts other
+  drivers' customers, so those rows show `-`. Timestamp is when the counter increase was
+  sampled (every ~5s).
 
 ### Customers
 - **LIVE CUSTOMERS** grid: Customer, Driver, Place, Status, Fare, Paid, Wait. Status updates

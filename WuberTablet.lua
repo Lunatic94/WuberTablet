@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.5.8"
+WA.Name, WA.Version = ADDON_NAME, "1.6.0"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -2065,7 +2065,7 @@ local function SkinScrollSF(sf, trackParent, width)
 end
 
 ----------------------------------------------------------------- pages
-local TABS = { "General", "Invite", "Spot", "Live", "Crew", "Riders", "Customers", "Spots", "Wuber", "Help" }
+local TABS = { "General", "Invite", "Spot", "Live", "Crew", "Riders", "Verified", "Customers", "Spots", "Wuber", "Help" }
 local TAB_TIPS = {
     General   = "Master switch, Wuber connection info, hook settings (keep hooks OFF), profile reset.",
     Invite    = "Bulk invite engine: rate, burst, group cap, auto-accept, name sources and queue status.",
@@ -2073,6 +2073,7 @@ local TAB_TIPS = {
     Live      = "Drivers online + places right now, with a 24h orders-per-hour chart for the selected place.",
     Crew      = "Tracked drivers: summons/hour, gold, uptime and a 14-day gold chart.",
     Riders    = "Per-rider summons/gold, averages, peak hour, 12h summons chart and best locations overview.",
+    Verified  = "Every verified summon (Wuber counter increase) as its own row: timestamp, driver, customer nick, place, fare and gold.",
     Customers = "Live customers with status, plus paid / finished history and driver payouts.",
     Spots     = "Best places to stand right now: est gold/h, 24h gold curve and your own daily gold.",
     Wuber     = "Record Wuber calls and replay them (x1, xN or loop).",
@@ -2103,6 +2104,9 @@ local function ShowTab(name)
     elseif name == "Customers" and WA.Customers and WA.Customers.Refresh then
         WA.Customers.lastRefresh = 0
         WA.Customers.Refresh()
+    elseif name == "Verified" and WA.Verified and WA.Verified.Refresh then
+        WA.Verified.lastRefresh = 0
+        WA.Verified.Refresh()
     end
     WA.UIRefresh = true
 end
@@ -2407,6 +2411,7 @@ do
         { "/wt crew       - driver gold/summons/sold/uptime table + gold chart" },
         { "/wt riders     - per-driver summons/hour + Sold (verified summons) + best locations" },
         { "/wt trades [n] - verified-sales leaderboard + recent verified sales" },
+        { "/wt verified   - open Verified tab: every verified summon row (time, driver, customer, place, gold)" },
         { "/wt snipe - weak #1 spots + paper-tiger crews (crew of 3 but clickers offline / raid full)" },
         { "/wt customers  - live summon customers (status) + paid history" },
         { "/wt spots      - best place + best gold/hour recommendations" },
@@ -3343,9 +3348,10 @@ do
             for i = Max(1, #list - 14), #list do
                 local e = list[i]
                 if type(e) == "table" then
-                    WA.Print(string.format("  %s  %-14s %-18s %s  (verified)",
-                        date("%d %b %H:%M", tonumber(e.at) or time()), e.name or "?",
-                        e.place or e.to or "?", fmtCoin(e.copper or e.price or 0)))
+                    WA.Print(string.format("  %s  %-14s cust %-14s %-18s %s  (verified #%s)",
+                        date("%d %b %H:%M:%S", tonumber(e.at) or time()), e.name or "?",
+                        e.customer or "-", e.place or e.to or "?",
+                        fmtCoin(e.copper or e.price or 0), tostring(e.rank or "-")))
                 end
             end
             if #list == 0 then WA.Print("  none yet") end
@@ -3362,9 +3368,9 @@ do
             for i = #list, Max(1, #list - 19), -1 do
                 local e = list[i]
                 if type(e) == "table" then
-                    WA.Print(string.format("  %s  %-18s %s  (verified)",
-                        date("%d %b %H:%M", tonumber(e.at) or time()), e.place or e.to or "?",
-                        fmtCoin(e.copper or e.price or 0)))
+                    WA.Print(string.format("  %s  cust %-14s %-18s %s  (verified #%s)",
+                        date("%d %b %H:%M:%S", tonumber(e.at) or time()), e.customer or "-",
+                        e.place or e.to or "?", fmtCoin(e.copper or e.price or 0), tostring(e.rank or "-")))
                 end
             end
         end
@@ -3585,11 +3591,13 @@ do
         -- Wuber's rider tooltip as "<Title>: N verified summons") is one ride this driver
         -- actually sold and completed. No guessing from disappear/reappear: a price update,
         -- pause or relog no longer creates a fake sale.
-        local function AddTrade(rec, k, tr, nowE, place, copper)
+        local function AddTrade(rec, k, tr, nowE, place, copper, customer, newRank)
             place = (type(place) == "string" and place ~= "") and place or rec.lastPlace or "?"
             copper = Max(0, floor(tonumber(copper) or 0))
+            if type(customer) == "string" and customer == "" then customer = nil end
             local row = { at = nowE, from = place, to = place, place = place,
-                          price = copper, copper = copper, dur = 0, why = "verified" }
+                          price = copper, copper = copper, dur = 0, why = "verified",
+                          customer = customer, rank = tonumber(newRank) or nil }
             rec.trades = type(rec.trades) == "table" and rec.trades or {}
             rec.trades[#rec.trades + 1] = row
             while #rec.trades > 40 do tremove(rec.trades, 1) end
@@ -3608,11 +3616,45 @@ do
             hb.tradeGold = (tonumber(hb.tradeGold) or 0) + copper
             tr.trades = type(tr.trades) == "table" and tr.trades or {}
             local g = { at = nowE, key = k, name = rec.name, from = place, to = place,
-                        place = place, price = copper, copper = copper, dur = 0, why = row.why }
+                        place = place, price = copper, copper = copper, dur = 0, why = row.why,
+                        customer = customer, rank = tonumber(newRank) or nil }
             tr.trades[#tr.trades + 1] = g
-            while #tr.trades > 200 do tremove(tr.trades, 1) end
+            while #tr.trades > 1000 do tremove(tr.trades, 1) end
             return row
         end
+        -- Customer nickname is only available for OUR OWN driver queue: Wuber broadcasts
+        -- every driver's lifetime verified count, but never broadcasts another driver's
+        -- rider names. For our own queue we pair each verified increase with the rider
+        -- who is in an arrived/paid state right now.
+        local saleUsed = type(Live._saleUsed) == "table" and Live._saleUsed or {}
+        Live._saleUsed = saleUsed
+        local CUST_SALE_ORDER = { paid = 1, done = 1, arrived = 2, waiting = 3, summoning = 3 }
+        local function ownDriverName(name)
+            local me = WA.PlayerInfo and WA.PlayerInfo()
+            return me and type(name) == "string" and strlower(name) == strlower(me.name)
+        end
+        local function ownCustomerForSale(k, name, nowE)
+            if not (ownDriverName(name) or (W and W.myKey and k == W.myKey)) then return nil end
+            local DR = W and type(W.Drive) == "table" and W.Drive or nil
+            local customers = DR and type(DR.customers) == "table" and DR.customers or nil
+            if not customers then return nil end
+            for ck, at in pairs(saleUsed) do
+                if nowE - (tonumber(at) or 0) > 900 then saleUsed[ck] = nil end
+            end
+            local best, bestScore, bestKey
+            for key, c in pairs(customers) do
+                if type(c) == "table" and type(c.name) == "string" and c.name ~= "" then
+                    local ck = tostring(c.key or key)
+                    local sc = not saleUsed[ck] and CUST_SALE_ORDER[c.state or ""] or nil
+                    if sc and (not bestScore or sc < bestScore) then
+                        best, bestScore, bestKey = c, sc, ck
+                    end
+                end
+            end
+            if best then saleUsed[bestKey] = nowE; return best.name end
+            return nil
+        end
+
         local list = (W and type(W.drivers) == "table") and W.drivers or {}
         local nowE = time()
         local dayKey = date("%Y%m%d", nowE)
@@ -3726,14 +3768,14 @@ do
                                 local pp = tonumber(p.price) or 0
                                 if pp <= 0 then pp = price end
                                 AddSummon(rec, k, tr, 1, pp, nowE, "rank", p.place)
-                                AddTrade(rec, k, tr, nowE, p.place, pp)
+                                AddTrade(rec, k, tr, nowE, p.place, pp, ownCustomerForSale(k, rec.name, nowE), rec.rank)
                             elseif PopEvent(rec, nowE, "seat") then
                                 -- pair with a confirmed seat completion already counted
-                                AddTrade(rec, k, tr, nowE, rec.lastPlace, price)
+                                AddTrade(rec, k, tr, nowE, rec.lastPlace, price, ownCustomerForSale(k, rec.name, nowE), rec.rank)
                             else
                                 AddSummon(rec, k, tr, 1, price, nowE, "rank")
                                 AddEvent(rec, nowE, "rank")
-                                AddTrade(rec, k, tr, nowE, rec.lastPlace, price)
+                                AddTrade(rec, k, tr, nowE, rec.lastPlace, price, ownCustomerForSale(k, rec.name, nowE), rec.rank)
                             end
                         end
                     elseif rank < rec.rank then
@@ -4604,6 +4646,9 @@ do
             }
             history[#history + 1] = entry
             while #history > 500 do tremove(history, 1) end
+            if status == "paid" then
+                Live.LinkSaleCustomer(entry.driver, entry.place, entry.name, nowE, entry.key)
+            end
             -- remember the driver's earning (separate exact counter on the tracked driver)
             if status == "paid" and type(tr.drivers) == "table" and type(entry.driver) == "string" then
                 local low = strlower(entry.driver)
@@ -4707,6 +4752,50 @@ do
         for i = #history, 1, -1 do
             local h = history[i]
             if type(h) ~= "table" or (tonumber(h.at) or 0) < cut then tremove(history, i) end
+        end
+    end
+
+    -- Attach a customer nickname to the latest unlinked verified-sale row (same driver/place,
+    -- last 15 min). Called when our own queue reports a completed ride.
+    function Live.LinkSaleCustomer(driver, place, customer, nowE, ckey)
+        local tr = Live.Track()
+        if not tr or type(tr.trades) ~= "table" or type(customer) ~= "string" or customer == "" then return end
+        nowE = nowE or time()
+        local me = WA.PlayerInfo and WA.PlayerInfo()
+        local own = me and type(driver) == "string" and strlower(driver) == strlower(me.name)
+        local bestIdx, bestScore
+        for i = #tr.trades, Max(1, #tr.trades - 80), -1 do
+            local e = tr.trades[i]
+            if type(e) == "table" and not e.customer and (nowE - (tonumber(e.at) or 0)) <= 900 then
+                local sameDriver = type(e.name) == "string" and type(driver) == "string" and strlower(e.name) == strlower(driver)
+                local samePlace = type(e.place) == "string" and type(place) == "string" and strlower(e.place) == strlower(place)
+                local score = (sameDriver and 2 or 0) + (samePlace and 1 or 0)
+                if (score >= 2 or (own and score >= 1)) then
+                    if not bestScore or score > bestScore or ((tonumber(e.at) or 0) > (tonumber(tr.trades[bestIdx].at) or 0)) then
+                        bestIdx, bestScore = i, score
+                    end
+                end
+            end
+        end
+        if not bestIdx then return end
+        local row = tr.trades[bestIdx]
+        row.customer = customer
+        row.custKey = ckey
+        if type(tr.drivers) == "table" then
+            for _, rec in pairs(tr.drivers) do
+                if type(rec) == "table" and type(rec.trades) == "table" and type(rec.name) == "string"
+                    and type(row.name) == "string" and strlower(rec.name) == strlower(row.name) then
+                    for j = #rec.trades, Max(1, #rec.trades - 12), -1 do
+                        local rt = rec.trades[j]
+                        if type(rt) == "table" and not rt.customer and (tonumber(rt.at) or 0) == (tonumber(row.at) or 0) then
+                            rt.customer = customer
+                            rt.custKey = ckey
+                            break
+                        end
+                    end
+                    break
+                end
+            end
         end
     end
 
@@ -5287,6 +5376,151 @@ do
         end
     end
 
+    -- ---------------------------------------------------------- VERIFIED SUMMONS LOG (one row per verified sale)
+    -- All state lives on WA.Verified to stay under Lua's 200-locals-per-chunk limit.
+    WA.Verified = { sort = "at", asc = false, rows = {}, lastRefresh = 0, last = {}, cols = {
+        { key = "at",       label = "When",     w = 108, tip = "When Wuber's verified-summon counter increased (sampled every few seconds, so timestamp is accurate to the poll interval)." },
+        { key = "driver",   label = "Driver",   w = 116, tip = "Driver who completed the verified summon." },
+        { key = "customer", label = "Customer", w = 122, tip = "Customer nickname. Wuber only shows rider names to the driver's own client, so your own verified sales show the nickname and other drivers' rows show '-' (their names are never broadcast)." },
+        { key = "place",    label = "Place",    w = 136, tip = "Location / destination the driver was offering when this verified summon was counted." },
+        { key = "fare",     label = "Fare",     w = 68,  tip = "Fare seen at the moment of the verified summon." },
+        { key = "gold",     label = "Gold",     w = 82,  tip = "Gold earned from this verified summon (free / guild-house rides = 0)." },
+        { key = "rank",     label = "#",        w = 42,  tip = "Driver's verified-summon count after this sale (the 'N verified summons' from Wuber's tooltip)." },
+    } }
+
+    function WA.Verified.Build()
+        local V = WA.Verified
+        local tr = Live.Track()
+        local rows = {}
+        local totalGold, totalSales, todayN, todayGold = 0, 0, 0, 0
+        local dayKey = date("%Y%m%d", time())
+        local seenDriver = {}
+        local list = tr and type(tr.trades) == "table" and tr.trades or {}
+        for i = 1, #list do
+            local e = list[i]
+            if type(e) == "table" and e.why == "verified" then
+                local at = tonumber(e.at) or 0
+                local gold = tonumber(e.copper or e.price) or 0
+                local name = e.name or e.driver or "?"
+                rows[#rows + 1] = {
+                    at = at, driver = name, customer = e.customer,
+                    place = e.place or e.to or "?",
+                    fare = tonumber(e.price) or gold, gold = gold,
+                    rank = tonumber(e.rank),
+                }
+                totalSales = totalSales + 1
+                totalGold = totalGold + gold
+                if date("%Y%m%d", at) == dayKey then todayN = todayN + 1; todayGold = todayGold + gold end
+                seenDriver[strlower(name)] = true
+            end
+        end
+        local sortKey, asc = V.sort, V.asc
+        table.sort(rows, function(a, b)
+            local va, vb
+            if sortKey == "driver" then va, vb = strlower(a.driver), strlower(b.driver)
+            elseif sortKey == "customer" then va, vb = strlower(a.customer or ""), strlower(b.customer or "")
+            elseif sortKey == "place" then va, vb = strlower(a.place or ""), strlower(b.place or "")
+            elseif sortKey == "fare" then va, vb = a.fare or 0, b.fare or 0
+            elseif sortKey == "gold" then va, vb = a.gold or 0, b.gold or 0
+            elseif sortKey == "rank" then va, vb = a.rank or 0, b.rank or 0
+            else va, vb = a.at or 0, b.at or 0 end
+            if va == vb then return (a.at or 0) > (b.at or 0) end
+            if asc then return va < vb end
+            return va > vb
+        end)
+        V.rows = rows
+        local driversN = 0
+        for _ in pairs(seenDriver) do driversN = driversN + 1 end
+        V.last = { sales = totalSales, gold = totalGold, drivers = driversN,
+                   todayN = todayN, todayGold = todayGold }
+    end
+
+    do
+        local p = NewPage("Verified")
+        local V = WA.Verified
+        V.page = p
+        V.top = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        V.top:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -2)
+        Tip(V.top, "Verified summons overview", "Every verified summon Wuber's counter confirmed since tracking started: total rows, today's rows/gold, total gold and number of drivers.")
+        V.title = NewLabel(p, "VERIFIED SUMMONS  |  one row per verified Wuber summon  |  click a column header to sort", TC.gold[1], TC.gold[2], TC.gold[3], FONT_SMALL)
+        V.title:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -24)
+        Tip(V.title, "Verified summons", "Each row is one increase of a driver's Wuber verified-summon counter (the 'N verified summons' in Wuber's rider tooltip). Hover any column name for its meaning.")
+        V.grid = MakeGrid(p, V.cols, 12, nil, nil)
+        AddHeader(V.grid, function(key)
+            if V.sort == key then V.asc = not V.asc else
+                V.sort = key
+                V.asc = (key == "driver" or key == "customer" or key == "place")
+            end
+            V.lastRefresh = 0
+        end)
+        V.info = NewLabel(p, "", TC.white[1], TC.white[2], TC.white[3], FONT_SMALL)
+        V.info:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -190)
+        V.note = NewLabel(p, "customer nickname = known for your own driver sales (Wuber only shows rider names to the driver); other drivers show '-' because Wuber never broadcasts their customers", TC.off[1], TC.off[2], TC.off[3], FONT_SMALL)
+        Tip(V.note, "Customer nickname", "Wuber broadcasts only each driver's lifetime verified count, not per-summon records or rider names. For your own driver queue the addon pairs the increase with the arrived/paid rider's name; for other drivers the customer stays unknown ('-'). Timestamps are the moment the counter increase was sampled (every ~5s).")
+
+        p.layout = function(w, h)
+            local inner = math.max(200, floor(w - 28))
+            V.top:SetWidth(inner); V.title:SetWidth(inner)
+            local rows = math.max(5, math.min(30, floor((h + 44 - 78) / GRID_ROW_H)))
+            V.grid:Layout(14, -44, inner, rows)
+            local infoY = V.grid.bottomY - 8
+            V.info:ClearAllPoints(); V.info:SetPoint("TOPLEFT", p, "TOPLEFT", 14, infoY); V.info:SetWidth(inner)
+            V.note:ClearAllPoints(); V.note:SetPoint("TOPLEFT", p, "TOPLEFT", 14, infoY - 20); V.note:SetWidth(inner)
+        end
+
+        V.Refresh = function()
+            local V = WA.Verified
+            if not V.page or not V.page:IsShown() then return end
+            local t = GetTime()
+            if V.lastRefresh and t - V.lastRefresh < 1.0 then return end
+            V.lastRefresh = t
+            V.Build()
+            for i, c in ipairs(V.cols) do
+                local h = V.grid.headers[i]
+                local active = V.sort == c.key
+                h.fs:SetText(c.label .. (active and (V.asc and " ^" or " v") or ""))
+                h.fs:SetTextColor(active and TC.gold[1] or TC.muted[1], active and TC.gold[2] or TC.muted[2], active and TC.gold[3] or TC.muted[3])
+            end
+            local used = 0
+            for i = 1, #V.rows do
+                local e = V.rows[i]
+                local row = GridRow(V.grid, i)
+                row:SetPoint("TOPLEFT", V.grid.child, "TOPLEFT", 0, -(i - 1) * GRID_ROW_H)
+                row.fs[1]:SetText(date("%d %b %H:%M:%S", e.at or time()))
+                row.fs[2]:SetText(e.driver or "?")
+                row.fs[3]:SetText(e.customer or "-")
+                row.fs[4]:SetText(e.place or "?")
+                row.fs[5]:SetText(fmtCoin(e.fare or 0))
+                row.fs[6]:SetText((e.gold or 0) > 0 and fmtCoin(e.gold) or "-")
+                row.fs[7]:SetText(e.rank and tostring(e.rank) or "-")
+                row:Show()
+                used = i
+            end
+            for i = used + 1, #V.grid.rows do V.grid.rows[i]:Hide() end
+            V.grid.child:SetHeight(Max(1, used * GRID_ROW_H))
+            local L = V.last or {}
+            V.top.fs:SetFormattedText(
+                "Verified summons logged: |cffF9C53E%d|r | today: |cff33E07A%d|r (%s) | all-time gold: %s | drivers: %d",
+                L.sales or 0, L.todayN or 0, fmtCoin(L.todayGold or 0), fmtCoin(L.gold or 0), L.drivers or 0)
+            V.info.fs:SetFormattedText("showing %d verified summon row(s), sorted by %s", #V.rows, V.sort)
+        end
+
+        function WA.Verified.Print()
+            local V = WA.Verified
+            V.Build()
+            local L = V.last or {}
+            WA.Print(string.format("verified summons: %d | today %d (%s) | all-time gold %s | drivers %d",
+                L.sales or 0, L.todayN or 0, fmtCoin(L.todayGold or 0), fmtCoin(L.gold or 0), L.drivers or 0))
+            for i = 1, Min(20, #V.rows) do
+                local e = V.rows[i]
+                WA.Print(string.format("  %s  %-14s  %-14s  %-18s  %s  (#%s)",
+                    date("%d %b %H:%M:%S", e.at or time()), e.driver or "?", e.customer or "-",
+                    e.place or "?", fmtCoin(e.gold or 0), tostring(e.rank or "-")))
+            end
+            if #V.rows == 0 then WA.Print("  no verified summons logged yet - leave the client online while Wuber runs") end
+        end
+    end
+
     -- ---------------------------------------------------------- timers/events
     WA.EventFrame:RegisterEvent("PLAYER_MONEY")
     WA.On("PLAYER_MONEY", function()
@@ -5302,6 +5536,8 @@ do
     WA.Every(1, function()
         Live.SampleCustomers()
         if custPage and custPage:IsShown() then Customers.Refresh() end
+        local vp = WA.Verified and WA.Verified.page
+        if vp and vp:IsShown() then WA.Verified.Refresh() end
     end)
 end
 
@@ -5329,7 +5565,7 @@ function UI.Layout()
     if w < 400 then w = WIN_DEF_W end
     if h < 300 then h = WIN_DEF_H end
 
-    -- tabs: 10 pill buttons that fill the tablet header width
+    -- tabs: pill buttons that fill the tablet header width
     local n = #TABS
     local avail = w - 28
     local tabW = math.min(108, floor((avail - (n - 1) * TAB_GAP) / n))
@@ -5482,11 +5718,13 @@ SlashCmdList["WUBERTABLET"] = function(msg)
     if cmd == "spots" or cmd == "best" then frame:Show(); ShowTab("Spots"); UI.Refresh(); return end
     if cmd == "riders" or cmd == "recommend" then frame:Show(); ShowTab("Riders"); UI.Refresh(); return end
     if cmd == "customers" or cmd == "cust" then frame:Show(); ShowTab("Customers"); UI.Refresh(); return end
+    if cmd == "verified" then frame:Show(); ShowTab("Verified"); UI.Refresh(); return end
+    if cmd == "verifiedprint" then WA.Verified.Print() return end
     if cmd == "places"  then Live.PrintPlaces() return end
     if cmd == "drivers" then Live.PrintDrivers() return end
     if cmd == "trades" or cmd == "sales" then Live.PrintTrades(arg) return end
     if cmd == "snipe" then Live.PrintSnipe() return end
-    WA.Print("commands: on off scan probe detect go now invite live crew riders customers spots best places drivers trades record play reset")
+    WA.Print("commands: on off scan probe detect go now invite live crew riders verified customers spots best places drivers trades snipe record play reset")
 end
 
 ---------------------------------------------------------------- init
