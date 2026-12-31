@@ -6,7 +6,7 @@ and replaying Wuber's own calls.
 
 Single file, no libraries, no dependencies besides Wuber itself.
 
-## Tablet UI (v1.5.2, upgraded Invite + Summon Simulator in v1.7.0, simulator responsiveness + Wuber tab button fix in v1.7.1, real-time 1x sim in v1.7.2)
+## Tablet UI (v1.5.2, upgraded Invite + Summon Simulator in v1.7.0, simulator responsiveness + Wuber tab button fix in v1.7.1, real-time 1x sim in v1.7.2, sniping/clickers model in v1.8.0)
 
 - WuberTablet is the **tablet companion** to Wuber's mobile-phone driver UI: it uses the same
   Inter fonts (`Wuber\Media\fonts`), the same night-violet / gold palette, pill tabs and flat
@@ -99,9 +99,8 @@ The Invite tab is now a two-column tablet layout: invite engine settings on the 
 - **Toggles** (all simulated, nothing is cast/clicked/invited in game):
   - **SUMMON:ON/OFF** — auto-summon cast speed vs manual casts (~60% slower + occasional fails).
   - **CLICK:ON/OFF** — auto-click invite/confirm speed vs manual (~9s invites + 25% declines).
-  - **SNIPE:ON/OFF** — periodically contests the #1 slot; a win gives +35% order share for 30s
-    and counts in SNIPES.
-  - **LOCKS:1-3** — number of Warlocks in your simulated crew (each handles one customer).
+  - **SNIPE:ON/OFF** — actively holds the #1 Wuber slot (auto-bump/priority). While #1, ~90% of arriving orders book you whenever a lock is free; failed snipes drop capture to ~45% for 25s.
+  - **CREW 1L+2C** — cycles crew presets: 1 lock + 2 clickers (default), 2L+2C, 3L+2C, 1L+1C, 1L+0C. A Wuber portal needs 2 clickers; fewer makes casts much slower and fail often.
   - **Real-time 1x** — the simulator runs at real clock speed once started. Use **SIM 1H** for an instant 1-hour projection.
 - **Lock cards**: three Warlock lock panels showing IDLE / INVITE % / SUMMON % with moving bars.
 - **Live stats**: sim time, gold, summons, average gold/hour, lost orders, snipes won, rivals.

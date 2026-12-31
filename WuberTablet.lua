@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "1.7.2"
+WA.Name, WA.Version = ADDON_NAME, "1.8.0"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -276,7 +276,7 @@ local DEFAULTS = {
     },
 
     play = { delay = 0.05, count = 5, loop = false },
-    sim  = { place = "", locks = 3, summonTime = 10, clickRate = 10, speed = 1,
+    sim  = { place = "", locks = 1, clickers = 2, summonTime = 10, clickRate = 10, speed = 1,
              autoSummon = true, autoClick = true, snipe = true, running = false },
     ui   = { minimap = true, w = 1040, h = 720 },
 }
@@ -334,6 +334,15 @@ function WA.InitDB()
     if (tonumber(WuberTabletDB.schema) or 1) < 7 then
         if WA.db.sim then WA.db.sim.speed = 1 end
         WuberTabletDB.schema = 7
+    end
+    -- schema 8: crew = 1 lock + 2 clickers; sniping captures the #1 slot effectively
+    if (tonumber(WuberTabletDB.schema) or 1) < 8 then
+        if WA.db.sim then
+            WA.db.sim.locks = 1
+            WA.db.sim.clickers = 2
+            WA.db.sim.snipe = true
+        end
+        WuberTabletDB.schema = 8
     end
     WA._profileKey = key
     BuildSkipSet()
@@ -2315,11 +2324,19 @@ do
         U.snipe = Button(U.card, "SNIPE:ON", function()
             WA.db.sim.snipe = not WA.db.sim.snipe
             if WA.Sim.Event then WA.Sim.Event("Sniping " .. (WA.db.sim.snipe and "ON" or "OFF")) end
-        end, 78, 24, false, "Snipe mode (simulated)", "ON: periodically snipes the #1 Wuber slot from weak/paper-tiger rivals. Winning a snipe gives +35% order share for 30s and counts in SNIPES.")
-        U.locks = Button(U.card, "LOCKS:3", function()
-            WA.db.sim.locks = (floor(tonumber(WA.db.sim.locks) or 3) % 3) + 1
-            if WA.Sim.Event then WA.Sim.Event("Crew size: " .. WA.db.sim.locks .. " Warlock(s)") end
-        end, 76, 24, false, "Warlocks / locks", "Number of summoners in your crew (1-3). Each lock handles one customer at a time. Click to cycle 1 -> 2 -> 3.")
+        end, 78, 24, false, "Snipe mode (simulated)", "ON: actively snipes / holds the #1 Wuber slot (auto-bump + priority + targeting paper-tiger rivals). While #1, arriving riders book you first: ~90% capture whenever a lock is free. Periodic snipes are counted in SNIPES; a failed snipe drops capture to ~45% for 25s.")
+        U.locks = Button(U.card, "CREW 1L+2C", function()
+            local cfg = WA.db.sim
+            local presets = {
+                { 1, 2 }, { 2, 2 }, { 3, 2 }, { 1, 1 }, { 1, 0 },
+            }
+            local curL, curC = floor(tonumber(cfg.locks) or 1), floor(tonumber(cfg.clickers) or 2)
+            local idx = 1
+            for i, pr in ipairs(presets) do if pr[1] == curL and pr[2] == curC then idx = i break end end
+            local nxt = presets[(idx % #presets) + 1]
+            cfg.locks, cfg.clickers = nxt[1], nxt[2]
+            if WA.Sim.Event then WA.Sim.Event(string.format("Crew: %d lock(s) + %d clicker(s)", nxt[1], nxt[2])) end
+        end, 104, 24, false, "Crew: locks + clickers", "Click to cycle crew presets: 1 lock + 2 clickers (standard, default) -> 2 locks + 2 clickers -> 3 locks + 2 clickers -> 1 lock + 1 clicker -> 1 lock + 0 clickers. A Wuber summon portal needs 2 clickers; with fewer the cast is much slower and often fails.")
         for i = 1, 3 do
             local box = CreateFrame("Frame", nil, U.card, "BackdropTemplate")
             Panel(box, TC.card, 0.95, 1, 1, TC.line)
@@ -2378,7 +2395,7 @@ do
         local ty = -78
         local tx = 12
         local toggles = { U.autoSummon, U.autoClick, U.snipe, U.locks }
-        local widths = { 98, 88, 82, 80 }
+        local widths = { 98, 84, 78, 104 }
         for i = 1, #toggles do
             toggles[i]:ClearAllPoints()
             toggles[i]:SetPoint("TOPLEFT", U.card, "TOPLEFT", tx, ty)
@@ -2443,8 +2460,9 @@ do
         U.autoClick:SetActive(cfg.autoClick and true or false)
         U.snipe:SetText("SNIPE:" .. (cfg.snipe and "ON" or "OFF"))
         U.snipe:SetActive(cfg.snipe and true or false)
-        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 3)))
-        U.locks:SetText("LOCKS:" .. locks)
+        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 1)))
+        local clickers = math.max(0, math.min(3, floor(tonumber(cfg.clickers) or 2)))
+        U.locks:SetText("CREW " .. locks .. "L+" .. clickers .. "C")
 
         for i = 1, 3 do
             local box = U.lockBox[i]
@@ -5899,6 +5917,12 @@ do
         if rivals == 0 and cplace then
             rivals = Max(tonumber(cplace.open) or 0, tonumber(cplace.drivers) or 0)
         end
+        -- live population sanity: every active rival at a place implies real order flow,
+        -- even when Wuber's ask counter or our tracked history is still thin
+        if rivals > 0 then
+            local implied = rivals * 15
+            if implied > demand then demand = implied end
+        end
 
         local waiting = liveRow and (tonumber(liveRow.waiting) or 0) or (cplace and tonumber(cplace.waiting) or 0)
         local bestHour
@@ -5915,18 +5939,30 @@ do
 
     function WA.Sim.Project(cfg, data)
         cfg = cfg or WA.db.sim
-        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 3)))
+        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 1)))
+        local clickers = math.max(0, math.min(3, floor(tonumber(cfg.clickers) or 2)))
         local clickRate = tonumber(cfg.clickRate) or 10
         local inviteDur = cfg.autoClick and math.max(1.0, 5.5 - clickRate * 0.3) or 9
         local summonDur = tonumber(cfg.summonTime) or 10
         if not cfg.autoSummon then summonDur = summonDur * 1.6 end
-        local cycle = inviteDur + summonDur + 0.6
         local success = (cfg.autoClick and 1 or 0.75) * (cfg.autoSummon and 1 or 0.88)
+        -- Wuber portal needs 2 clickers; fewer clickers makes the cast much slower/fails often
+        if clickers < 2 then
+            summonDur = summonDur * (clickers == 1 and 2.5 or 8)
+            success = success * (clickers == 1 and 0.55 or 0.2)
+        end
+        local cycle = inviteDur + summonDur + 0.8
         local capacity = locks * (3600 / cycle) * success
-        local weight = locks * (cfg.snipe and 1.35 or 1) * (cfg.autoClick and 1.05 or 0.85)
         local rivals = math.max(0, tonumber(data.rivals) or 0)
-        local share = rivals > 0 and (weight / (rivals + weight)) or 1
-        if cfg.snipe then share = math.min(0.95, share * 1.25) end
+        local share
+        if rivals <= 0 then share = 1
+        elseif cfg.snipe then
+            -- sniping holds the #1 Wuber slot: riders book us first whenever a lock is free
+            share = math.min(0.95, 0.90 + 0.03 * (clickers - 2) + 0.02 * (locks - 1))
+        else
+            local weight = locks * 0.9 * (cfg.autoClick and 1.0 or 0.75)
+            share = weight / (rivals + weight)
+        end
         local served = math.min(capacity, (tonumber(data.demand) or 0) * share)
         return { served = served, goldH = served * (tonumber(data.fare) or 0),
                  share = share, capacity = capacity, cycle = cycle }
@@ -6001,7 +6037,7 @@ do
         local S = WA.Sim
         for i = 1, 3 do S.locks[i] = { stage = 0, t = 0, dur = 0, fare = 0 } end
         S.elapsed, S.gold, S.summons, S.lost, S.snipes, S.orders = 0, 0, 0, 0, 0, 0
-        S.orderAcc, S.snipeTimer, S.snipeBoostUntil = 0, 18, nil
+        S.orderAcc, S.snipeTimer, S.snipeBoostUntil, S.snipeDownUntil = 0, 4, nil, nil
         S.sampleAt, S.sampleGold, S.smoothRate = 0, 0, nil
         S.history, S.events = {}, {}
         S.chartDirty = true
@@ -6030,8 +6066,11 @@ do
         if dt <= 0 then return end
         local place = WA.Sim.RefreshPlace()
         local data = WA.Sim.Data(place)
-        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 3)))
+        local locks = math.max(1, math.min(3, floor(tonumber(cfg.locks) or 1)))
+        local clickers = math.max(0, math.min(3, floor(tonumber(cfg.clickers) or 2)))
         local summonTime = tonumber(cfg.summonTime) or 10
+        local castMul = clickers < 2 and (clickers == 1 and 2.5 or 8) or 1
+        local castFail = clickers < 2 and (clickers == 1 and 0.45 or 0.8) or 0
 
         S.elapsed = (S.elapsed or 0) + dt
         if S.snipeBoostUntil and S.elapsed >= S.snipeBoostUntil then S.snipeBoostUntil = nil end
@@ -6049,7 +6088,7 @@ do
                         if cfg.autoClick or math.random() >= 0.25 then
                             L.stage = 2
                             L.t = 0
-                            L.dur = cfg.autoSummon and summonTime or summonTime * 1.6
+                            L.dur = (cfg.autoSummon and summonTime or summonTime * 1.6) * castMul
                             if not cfg.autoClick then WA.Sim.Event("Manual click accepted invite (lock " .. i .. ")") end
                         else
                             L.stage, L.t, L.dur = 0, 0, 0
@@ -6057,10 +6096,11 @@ do
                             WA.Sim.Event("Invite declined - no auto-click (lock " .. i .. ")")
                         end
                     else
-                        local failed = (not cfg.autoSummon) and math.random() < 0.12
+                        local failed = ((not cfg.autoSummon) and math.random() < 0.12)
+                            or (castFail > 0 and math.random() < castFail)
                         if failed then
                             S.lost = (S.lost or 0) + 1
-                            WA.Sim.Event("Summon failed - manual cast (lock " .. i .. ")")
+                            WA.Sim.Event("Summon failed - " .. (clickers < 2 and "not enough clickers" or "manual cast") .. " (lock " .. i .. ")")
                         else
                             S.gold = (S.gold or 0) + (tonumber(L.fare) or 0)
                             S.summons = (S.summons or 0) + 1
@@ -6073,22 +6113,24 @@ do
             end
         end
 
-        -- sniping simulation: periodically contest the #1 slot
+        -- sniping simulation: actively holds the #1 Wuber slot (auto-bump + priority)
         if cfg.snipe and (tonumber(data.rivals) or 0) > 0 then
             S.snipeTimer = (S.snipeTimer or 0) - dt
             if S.snipeTimer <= 0 then
-                local chance = math.min(0.85, 0.45 + 0.12 * locks + ((data.waiting or 0) > 0 and 0.1 or 0))
+                local chance = math.min(0.95, 0.72 + (clickers >= 2 and 0.12 or 0) + ((data.waiting or 0) > 0 and 0.06 or 0) + 0.04 * (locks - 1))
                 if math.random() < chance then
                     S.snipes = (S.snipes or 0) + 1
-                    S.snipeBoostUntil = S.elapsed + 30
-                    WA.Sim.Event("SNIPE won: stole #1 slot (+35% orders 30s)")
+                    S.snipeDownUntil = nil
+                    WA.Sim.Event("SNIPE #1 secured: riders book us first (#" .. S.snipes .. ")")
                 else
-                    WA.Sim.Event("Snipe failed: rival held rank")
+                    S.snipeDownUntil = S.elapsed + 25
+                    WA.Sim.Event("Snipe failed: rival held rank 25s")
                 end
-                S.snipeTimer = 22 + math.random() * 22
+                S.snipeTimer = 28 + math.random() * 22
             end
         else
             S.snipeTimer = 12
+            S.snipeDownUntil = nil
         end
 
         -- customer orders arrive from the spot's demand/hour
@@ -6096,23 +6138,29 @@ do
         while S.orderAcc >= 1 do
             S.orderAcc = S.orderAcc - 1
             S.orders = (S.orders or 0) + 1
-            local weight = locks * (cfg.snipe and 1.35 or 1) * (S.snipeBoostUntil and 1.5 or 1)
-            local rivals = math.max(0, tonumber(data.rivals) or 0)
-            local pOurs = rivals > 0 and (weight / (rivals + weight)) or 1
-            if math.random() < pOurs then
-                local free
-                for i = 1, locks do
-                    if S.locks[i].stage == 0 then free = i break end
+            local free
+            for i = 1, locks do
+                if S.locks[i].stage == 0 then free = i break end
+            end
+            if free then
+                local rivals = math.max(0, tonumber(data.rivals) or 0)
+                local pOurs
+                if rivals <= 0 then
+                    pOurs = 1
+                elseif cfg.snipe then
+                    -- holding #1 slot: most arriving riders book us while we have a free lock
+                    pOurs = (S.snipeDownUntil and S.elapsed < S.snipeDownUntil) and 0.45 or math.min(0.95, 0.90 + 0.03 * (clickers - 2) + 0.02 * (locks - 1))
+                else
+                    local weight = locks * 0.9 * (cfg.autoClick and 1.0 or 0.75)
+                    pOurs = weight / (rivals + weight)
                 end
-                if free then
+                if math.random() < pOurs then
                     local L = S.locks[free]
                     L.stage = 1
                     L.t = 0
                     L.fare = data.fare or 0
                     local clickRate = tonumber(cfg.clickRate) or 10
                     L.dur = cfg.autoClick and math.max(1.0, 5.5 - clickRate * 0.3) or 9
-                else
-                    S.lost = (S.lost or 0) + 1 -- all locks busy, customer went elsewhere
                 end
             end
         end
