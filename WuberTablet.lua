@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "2.0.0"
+WA.Name, WA.Version = ADDON_NAME, "2.0.1"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -321,6 +321,11 @@ function WA.InitDB()
     WA.accountDB = WuberTabletDB
     WA.charDB    = WuberTabletCharDB
     WA.db        = WA.Merge(prof, WA.Copy(DEFAULTS))
+    -- Wuber function wrapping taints secure Blizzard UI (nameplates, health
+    -- bars, Edit Mode). Never restore an enabled value from an older profile.
+    WA.db.hook.enabled = false
+    if type(prof.hook) ~= "table" then prof.hook = {} end
+    prof.hook.enabled = false
     -- schema 2: function hooks default OFF (wrapping Wuber functions taints its secure buttons)
     if (tonumber(WuberTabletDB.schema) or 1) < 2 then
         WA.db.hook.enabled = false
@@ -529,10 +534,11 @@ end
 function H.Scan()
     if not WA.db then return end
     H.detected = WA.IsLoaded("Wuber")
-    if not WA.db.hook.enabled then
-        WA.LogAdd("scan: hooks are OFF (enable them on the General tab)")
-        return
-    end
+    -- Wrapping Wuber functions is unsafe on this client: it taints secure
+    -- Blizzard UI callbacks. Keep the UI checkbox from re-enabling the path.
+    WA.db.hook.enabled = false
+    WA.LogAdd("scan: function hooks are disabled to protect Blizzard UI from taint")
+    return
     local found = {}
     for name, val in pairs(_G) do
         if type(val) == "table" and IsPrefix(name) and not SkipName(name) then
@@ -2553,8 +2559,8 @@ do
         function() return WA.db.enabled end, function(v) WA.db.enabled = v end)
 
     r = st.Add(26)
-    CheckBox(r, "Enable Wuber function hooks (advanced - KEEP OFF: breaks Wuber channels + taints buttons)",
-        function() return WA.db.hook.enabled end, function(v) WA.db.hook.enabled = v end)
+    CheckBox(r, "Wuber function hooks disabled (prevents taint in Blizzard UI)",
+        function() return false end, function() WA.db.hook.enabled = false end)
 
     r = st.Add(44)
     Slider(r, "Wuber hook depth (how deep to walk Wuber tables)", 0, 4, 1,

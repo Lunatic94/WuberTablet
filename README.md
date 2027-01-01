@@ -6,7 +6,7 @@ and replaying Wuber's own calls.
 
 Single file, no libraries, no dependencies besides Wuber itself.
 
-## Tablet UI (v2.0.0)
+## Tablet UI (v2.0.1)
 
 The screenshots below show the in-game Wuber Tablet interface, with each image next to the tab it documents.
 
@@ -88,7 +88,7 @@ counter** — the `N verified summons` Wuber shows when you hover a rider (drive
 
 ## What it does
 
-### Invite tab + Summon Simulator (v2.0.0)
+### Invite tab + Summon Simulator (v2.0.1)
 The Invite tab is now a two-column tablet layout: invite engine settings on the left and a
 **live Summon Simulator** card on the right.
 
@@ -129,10 +129,9 @@ The Invite tab is now a two-column tablet layout: invite engine settings on the 
 - A timer re-fires Wuber's own `add / update / sync / refresh` calls, so your spot always
   looks like the freshest one.
 
-> **Function hooks are OFF by default and should stay off.** Wrapping Wuber functions taints
-> Wuber's own channel and secure code: chat channel joins can stop working and the game throws
-> taint errors (`TextStatusBar` secret compare, `Wrap frame cannot be used`, ...). `schema 5`
-> forces them off once for existing profiles. The Live, Crew, Riders, Customers and Spots tabs
+> **Function hooks are disabled.** Wrapping Wuber functions taints Wuber's own channel and
+> Blizzard's secure UI: nameplates, health bars and Edit Mode can throw taint errors. The add-on
+> forces hooks off on every load, including older profiles. The Live, Crew, Riders, Customers and Spots tabs
 > do **not** need hooks - they only read Wuber's tables (polling, no `W.Listen`).
 
 ### 4. Live overview + local history (works at level 1, read-only)
@@ -454,7 +453,7 @@ WuberTablet/
 
 ## Notes
 
-- **Wuber function hooks are OFF by default** (General tab: "Enable Wuber function hooks").
+- **Wuber function hooks are disabled** (General tab shows the disabled state).
   Wrapping Wuber's own Lua functions taints its secure buttons and leaks taint into
   Blizzard UI (causing `SpellStopCasting` / `SecureHandlers: Wrap frame cannot be used` errors).
   Leave them off for normal use: the Live tab, history, invites and slash commands need no hooks.
