@@ -6,7 +6,9 @@ and replaying Wuber's own calls.
 
 Single file, no libraries, no dependencies besides Wuber itself.
 
-## Tablet UI (v1.5.2, upgraded Invite + Summon Simulator in v1.7.0, simulator responsiveness + Wuber tab button fix in v1.7.1, real-time 1x sim in v1.7.2, sniping/clickers model in v1.8.0, aggressive public-chat sniper + ultra-aggressive sim sniping in v1.9.0)
+## Tablet UI (v2.0.0)
+
+The screenshots below show the in-game Wuber Tablet interface, with each image next to the tab it documents.
 
 - WuberTablet is the **tablet companion** to Wuber's mobile-phone driver UI: it uses the same
   Inter fonts (`Wuber\Media\fonts`), the same night-violet / gold palette, pill tabs and flat
@@ -86,7 +88,7 @@ counter** — the `N verified summons` Wuber shows when you hover a rider (drive
 
 ## What it does
 
-### Invite tab + Summon Simulator (v1.7.0)
+### Invite tab + Summon Simulator (v2.0.0)
 The Invite tab is now a two-column tablet layout: invite engine settings on the left and a
 **live Summon Simulator** card on the right.
 
@@ -100,6 +102,8 @@ The Invite tab is now a two-column tablet layout: invite engine settings on the 
   - **SUMMON:ON/OFF** — auto-summon cast speed vs manual casts (~60% slower + occasional fails).
   - **CLICK:ON/OFF** — auto-click invite/confirm speed vs manual (~9s invites + 25% declines).
   - **SNIPE:ON/OFF** — ULTRA-AGGRESSIVE sniping: instantly claims every summon request at the spot and intercepts overflow riders from public chat / other spots (large extra demand stream). Captures ~100% of arrivals whenever a lock is free and never loses a snipe; only crew cast speed/clickers limit throughput. SNIPES counts riders grabbed.
+  - **SNIPE AGGRO slider** — sets simulator sniper aggression from 0–100%. Lower values reduce rider capture and overflow demand; 100% uses the most aggressive model.
+  - **CMP** — compares the crew presets at the selected spot and reports projected summons/hour and gold/hour.
 - **AGGRESSIVE SNIPER (Invite tab / `/wt sniper on|off`)** — watches Trade/General/LFG/World + Say/Yell for summon requests at your spot, instantly whispers the rider and queues an invite. Re-whispers the same asker every few minutes (configurable), bypassing Wuber's slow once-per-hour/one-driver-turn AutoReply. No hooks, no `/run`, no protected calls.
   - **CREW 1L+2C** — cycles crew presets: 1 lock + 2 clickers (default), 2L+2C, 3L+2C, 1L+1C, 1L+0C. A Wuber portal needs 2 clickers; fewer makes casts much slower and fail often.
   - **Real-time 1x** — the simulator runs at real clock speed once started. Use **SIM 1H** for an instant 1-hour projection.
@@ -208,7 +212,7 @@ OptionalDeps: Wuber
 | Minimap | blue **"W"** button — click to open, drag to move around the ring |
 | Macro / keybind | put `/wt` in a macro (no `/run` scripts needed) |
 
-The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots · Wuber · Help**.
+The window has eleven tabs: **General · Invite · Spot · Live · Crew · Riders · Verified · Customers · Spots · Wuber · Help**.
 
 ---
 
@@ -232,6 +236,8 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 /wt sim [spot]         open Invite tab + Summon Simulator at a spot
 /wt simrun             start / pause the simulator
 /wt sim1h              fast-forward 1 simulated hour at the chosen spot
+/wt simaggro N         set simulator sniper aggression (0–100)
+/wt simcmp             compare crew presets at the current spot
 /wt customers | cust   open the Customers tab (live status + paid history)
 /wt spots | best       open the Spots tab (best place, best hours, your gold)
 /wt places             print top places with orders/competition/demand
@@ -250,6 +256,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 ## UI tabs
 
 ### General
+
+![General tab: addon settings and status](screenshots/general.png)
+
 - Master switch.
 - **Wuber hook depth** — how many levels deep to walk Wuber's tables (0–4).
 - Toggle call logging and argument storage (needed for bump + replay).
@@ -258,6 +267,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
   invites, bumps, lists forced #1, replays.
 
 ### Invite
+
+![Invite tab: invite controls and summon simulator](screenshots/invite-simulator.png)
+
 - Auto invite on/off, rate per second (1–40), burst per tick (1–20), flush interval (0.02–1.00 s).
 - Stop inviting at group size (0 = off).
 - Auto-accept incoming invites, auto convert to raid, de-duplicate.
@@ -265,6 +277,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 - Buttons: **Rescan names**, **Clear queue**, **GO NOW**.
 
 ### Spot
+
+![Spot tab: spot priority controls](screenshots/spot.png)
+
 - Force my spot to #1 in every list Wuber returns.
 - Auto-fire select / use / teleport calls.
 - Keep-alive bump interval (0.25–15 s).
@@ -274,6 +289,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 - Live counter: bumps, lists re-ordered.
 
 ### Live
+
+![Live tab: driver and place tables with order history chart](screenshots/live.png)
+
 - Top line: Wuber loaded or not, drivers online (open/busy), number of places seen, orders heard this hour.
 - **DRIVERS ONLINE** table (6 visible rows, scroll with mouse wheel): Driver, Location, St,
   Price (H tag when a WUBER HOUR fare), Q (queue), Up (recorded uptime), Sum (verified rank +
@@ -288,6 +306,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
   `WuberTabletDB.track`.
 
 ### Crew
+
+![Crew tab: tracked drivers and gold-per-day chart](screenshots/crew.png)
+
 - Every driver Wuber has heard, online or offline, with tracked totals: uptime, estimated
   summons, estimated gold, sold verified summons, last location, price, queue and last seen.
 - 7 visible rows, scroll with mouse wheel. Click a header to sort by **gold, summons, uptime**,
@@ -298,6 +319,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
 - History is saved per driver per day (14 days kept) and survives logout/login.
 
 ### Riders
+
+![Riders tab: rider activity and location earnings](screenshots/riders.png)
+
 - Top lines: **BEST SPOT NOW** (est gold/h per driver, drivers, ask/h, fare) and the top rider
   this hour.
 - **RIDERS** grid (6 visible rows, sortable): Rider, Location, St, S/h (summons this hour),
@@ -308,6 +332,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
   riders), Est g/h/driver and Best hr. The top row is the recommended spot.
 
 ### Verified
+
+![Verified tab: timestamped verified summon rows](screenshots/verified.png)
+
 - **VERIFIED SUMMONS** grid (fits tablet height, sortable on every column): When, Driver,
   Customer, Place, Fare, Gold, 1h (same driver's verified summons in the last 60 minutes,
   sortable to rank the busiest summoners right now), # (verified count after the sale). One row
@@ -319,6 +346,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
   sampled (every ~5s).
 
 ### Customers
+
+![Customers tab: live customer and completed history panels](screenshots/customers.png)
+
 - **LIVE CUSTOMERS** grid: Customer, Driver, Place, Status, Fare, Paid, Wait. Status updates
   live from Wuber's driver queue; on paid/done trade the row leaves this list.
 - **PAID / FINISHED HISTORY** grid: Customer, Driver, Place, Status, Gold, When. Paid entries
@@ -328,6 +358,9 @@ The window has eight tabs: **General · Invite · Spot · Live · Crew · Spots 
   tracks the customers Wuber shows to your client.
 
 ### Spots
+
+![Spots tab: best locations and gold-per-hour charts](screenshots/spots.png)
+
 - **BEST SPOTS** grid (5 visible rows, sortable, click a row to select): Place, Open, Wait,
   Ask/h, Best hr, Best g/h, Gold/h (observed tracked drivers once 30+ min of data exists, else
   demand/hour x fare / open drivers), built from your persisted hour-of-day history plus live
@@ -345,6 +378,9 @@ cannot write into its own AddOns folder. It is written on logout or `/reload` an
 on next login, so all history persists automatically.
 
 ### Wuber
+
+![Wuber tab: call recording and replay controls](screenshots/wuber.png)
+
 - Start/stop recording, play x1, play xN, loop toggle.
 - Playback delay and count.
 - Scrollable list of the most-called hooked functions with a **replay** button per row.
