@@ -2,7 +2,7 @@
 ## Title: Wuber Tablet
 ## Notes: Faster invites + always #1 Wuber summon spot.  /wt /wtz
 ## Author: you
-## Version: 2.0.2
+## Version: 2.0.3
 ## SavedVariables: WuberTabletDB
 ## SavedVariablesPerCharacter: WuberTabletCharDB
 ## OptionalDeps: Wuber

@@ -6,7 +6,7 @@ and replaying Wuber's own calls.
 
 Single file, no libraries, no dependencies besides Wuber itself.
 
-## Tablet UI (v2.0.2)
+## Tablet UI (v2.0.3)
 
 The screenshots below show the in-game Wuber Tablet interface, with each image next to the tab it documents.
 
