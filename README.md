@@ -1,6 +1,6 @@
 # Wuber Tablet
 
-A companion add-on for **Wuber** on **World of Warcraft Classic Era (1.60.1)**.
+A companion add-on for **Wuber** on **World of Warcraft Forever (1.60.1)**.
 It speeds up everything around Wuber's summon flow — invites, your spot in the summon list,
 and replaying Wuber's own calls.
 
@@ -463,4 +463,4 @@ WuberTablet/
 
 - Profiles are per character (`WuberTabletDB.profiles["name-realm"]`).
 - Wuber is only touched through its Lua globals; nothing in Wuber's files is modified.
-- Classic Era only in practice — the APIs used are guarded so newer clients won't hard-error.
+- WoW Forever only in practice — the APIs used are guarded so newer clients won't hard-error.

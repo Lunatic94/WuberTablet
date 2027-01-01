@@ -18,7 +18,7 @@ local Min = function(a, b) return a < b and a or b end
 local Max = function(a, b) return a > b and a or b end
 local unpack = (_G.table and _G.table.unpack) or _G.unpack
 
--- Classic Era / retail aliases: only create a global when the client lacks it.
+-- WoW Forever / retail aliases: only create a global when the client lacks it.
 -- (Locals would bust Lua's 200-locals-per-chunk limit in this single file, and writing
 -- globals Blizzard secure code reads can carry this file's taint into protected calls
 -- such as SetPreferredGamepadInteractTarget at VARIABLES_LOADED. On clients that still
@@ -1366,7 +1366,7 @@ end
 UI.Theme = { C = TC, Code = Code, Hex = hex }
 
 -- Fonts: Inter from Wuber's Media/fonts, same files Wuber uses. Blizzard/Arial Narrow fallback.
--- NOTE: this Classic client breaks FontObjects made with CreateFont (SetText then raises
+-- NOTE: this Forever client breaks FontObjects made with CreateFont (SetText then raises
 -- "FontString:SetText(): Font not set"), and SetFont returns false for addon fonts even when they
 -- load. So, exactly like Wuber's Theme/Tokens.T.SetFont: set Arial Narrow first, then set Inter
 -- on the string with SetFont and ignore the return value.
