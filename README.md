@@ -6,7 +6,7 @@ and replaying Wuber's own calls.
 
 Single file, no libraries, no dependencies besides Wuber itself.
 
-## Tablet UI (v2.0.1)
+## Tablet UI (v2.0.2)
 
 The screenshots below show the in-game Wuber Tablet interface, with each image next to the tab it documents.
 
@@ -18,8 +18,9 @@ The screenshots below show the in-game Wuber Tablet interface, with each image n
   default "mix" translucency (top ~80%, bottom ~88% glass). Cards, tabs and buttons use
   Wuber's pill/14px radius.
 - **Tablet status bar**: clock + Wuber Tablet brand on the left, Dynamic Island pill in the
-  centre showing the active tab, and Wuber signal bars + battery on the right. A home
-  indicator pill at the bottom centre closes the window (minimap W or `/wt` reopens it).
+  centre showing the active tab, and Wuber signal bars + battery on the right. A red-on-hover
+  **X close button** sits at the top-right corner of the status bar, and a home indicator pill
+  at the bottom centre; both close the window (minimap W or `/wt` reopens it).
 - The whole window is **resizable** (drag the lower-right corner). Default 1040x720, bounds
   860x600 to 1800x1200. Every tab, table, chart, label and the status bar lays itself out again
   for the new size. The size is saved per profile in `WuberTabletDB.profiles[*].ui`.

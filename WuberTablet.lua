@@ -30,7 +30,7 @@ if _G.strfind  == nil then _G.strfind  = string.find  end
 if _G.gsub     == nil then _G.gsub     = string.gsub  end
 if _G.gmatch   == nil then _G.gmatch   = string.gmatch end
 
-WA.Name, WA.Version = ADDON_NAME, "2.0.1"
+WA.Name, WA.Version = ADDON_NAME, "2.0.2"
 WA.Modules, WA.Log, WA.Bus, WA.Tickers = {}, {}, {}, {}
 WA.LogMax = 300
 WA.UIRefresh = false
@@ -2339,7 +2339,7 @@ islandTxt:SetText("GENERAL")
 -- right ear: signal bars + battery (Wuber art)
 local right = CreateFrame("Frame", nil, topBar)
 right:SetSize(60, 16)
-right:SetPoint("RIGHT", topBar, "RIGHT", -4, 0)
+right:SetPoint("RIGHT", topBar, "RIGHT", -26, 0) -- leaves room for the X close button
 
 local sigBtn = CreateFrame("Button", nil, right)
 sigBtn:SetSize(18, 11)
@@ -2396,6 +2396,37 @@ else
     battOut:SetAllPoints(battBtn)
 end
 Tip(battBtn, "Battery", "Tablet battery: 72% charge, matching Wuber's status bar.")
+
+-- close button (top-right X): tap to hide the window, same as the bottom home pill
+local closeBtn = CreateFrame("Button", nil, topBar)
+closeBtn:SetSize(22, 16)
+closeBtn:SetPoint("RIGHT", topBar, "RIGHT", -2, 0)
+SetLv(closeBtn, 6)
+local closeX = FS(closeBtn, "OVERLAY", Font("bold", 13))
+closeX:SetPoint("CENTER", closeBtn, "CENTER", 0, -1)
+closeX:SetText("\195\151")
+local function PaintClose(hover, down)
+    local fill = down and TC.gold or (hover and TC.red or TC.card)
+    local border = down and TC.goldPress or (hover and TC.red or TC.line)
+    Panel(closeBtn, fill, 1, 1, 1, border, 8)
+    local r, g, b = C(TC.white)
+    closeX:SetTextColor(r, g, b, hover and 1 or 0.85)
+end
+PaintClose(false, false)
+closeBtn:SetScript("OnEnter", function(self)
+    PaintClose(true, false)
+    UI.ShowTip(self, "Close", "Hide Wuber Tablet. The minimap W or /wt opens it again.")
+end)
+closeBtn:SetScript("OnLeave", function()
+    PaintClose(false, false)
+    UI.HideTip()
+end)
+closeBtn:SetScript("OnMouseDown", function() PaintClose(true, true) end)
+closeBtn:SetScript("OnMouseUp", function() PaintClose(true, false) end)
+closeBtn:SetScript("OnClick", function()
+    UI.HideTip()
+    frame:Hide()
+end)
 
 -- resize grip: drag the lower-right corner
 local grip = CreateFrame("Button", nil, frame)
